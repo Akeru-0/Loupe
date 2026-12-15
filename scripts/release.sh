@@ -2,7 +2,11 @@
 # Publishes a Loupe release that installed copies update to (Sparkle):
 #   builds the release app, signs it (the "Loupe" certificate), zips it, signs the zip with the Sparkle key in this
 #   Mac's keychain, writes the update feed (appcast.xml) and publishes both as GitHub release v<version>.
-# Usage: scripts/release.sh 0.2.0 ["What's new, one line per item"]
+# Usage: scripts/release.sh fix|feature|<version> ["What's new, one line per item"]
+#   fix      smaller fixes: 1.5.0 → 1.5.1 → 1.5.2 …
+#   feature  only a major feature update: 1.5.7 → 1.6.0
+#   <version> an exact version, e.g. 2.0.0
+#   (the 0.1.x releases were the 1.5 line: the first fix after them is 1.5.1)
 #
 # Once per Mac, before the first release:
 #   - Sparkle's tools: they're downloaded into .tools/ by this script.
@@ -16,7 +20,15 @@ VERSION="$1"
 NOTES="$2"
 REPO=Akeru-0/Loupe
 SPARKLE=2.10.1
-[ -n "$VERSION" ] || { echo "usage: scripts/release.sh <version> [notes]" >&2; exit 1; }
+[ -n "$VERSION" ] || { echo "usage: scripts/release.sh fix|feature|<version> [notes]" >&2; exit 1; }
+if [ "$VERSION" = fix ] || [ "$VERSION" = feature ]; then
+  LAST=$(git tag -l 'v*' --sort=-v:refname | head -1 | sed 's/^v//')
+  case "$LAST" in ''|0.*) LAST=1.5.0 ;; esac
+  IFS=. read -r MAJOR MINOR PATCH <<EOV
+$LAST
+EOV
+  if [ "$VERSION" = fix ]; then VERSION="$MAJOR.$MINOR.$((PATCH + 1))"; else VERSION="$MAJOR.$((MINOR + 1)).0"; fi
+fi
 TAG="v$VERSION"
 
 # Only what's on GitHub's main is released.
