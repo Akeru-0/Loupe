@@ -46,28 +46,55 @@ struct LibraryToolbar: ToolbarContent {
         ToolbarItem { sortMenu }
     }
 
+    /// In the viewer, the slider and the − / + buttons zoom the photo instead of the grid (`model.viewerZoom`).
+    private var isViewing: Bool { model.viewerPhotoID != nil }
+
     private var zoomSlider: some View {
-        Slider(value: zoom, in: 0...Double(Self.levels.count - 1), step: 1) {
-            Text("Zoom")
-        } minimumValueLabel: {
-            Image(systemName: "minus.magnifyingglass")
-        } maximumValueLabel: {
-            Image(systemName: "plus.magnifyingglass")
+        Group {
+            if isViewing {
+                // Continuous, fit … 400 %; disabled for videos.
+                Slider(value: viewerZoom, in: 0...1) {
+                    Text("Zoom")
+                } minimumValueLabel: {
+                    Image(systemName: "minus.magnifyingglass")
+                } maximumValueLabel: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .disabled(model.viewerZoom == nil)
+            } else {
+                Slider(value: zoom, in: 0...Double(Self.levels.count - 1), step: 1) {
+                    Text("Zoom")
+                } minimumValueLabel: {
+                    Image(systemName: "minus.magnifyingglass")
+                } maximumValueLabel: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+            }
         }
         .labelsHidden()
         .frame(width: 200)
         .padding(.horizontal, 8)  // room inside the toolbar's capsule around the magnifier icons
-        .help("Zoom")
+        .help(model.viewerZoom.map { "Zoom: \(Double($0.magnification).formatted(.percent.precision(.fractionLength(0))))" } ?? "Zoom")
     }
 
     private var zoomButtons: some View {
         HStack(spacing: 12) {
-            Button { model.columns = GridLayout.zoomed(model.columns, by: 1) } label: { zoomSymbol("minus.magnifyingglass") }
-                .help("Zoom Out")
-                .disabled(model.columns >= Self.levels.last!)
-            Button { model.columns = GridLayout.zoomed(model.columns, by: -1) } label: { zoomSymbol("plus.magnifyingglass") }
-                .help("Zoom In")
-                .disabled(model.columns <= Self.levels.first!)
+            if isViewing {
+                let zoom = model.viewerZoom
+                Button { zoomViewer(by: 1 / ViewerZoom.step) } label: { zoomSymbol("minus.magnifyingglass") }
+                    .help("Zoom Out")
+                    .disabled(zoom?.canZoomOut != true)
+                Button { zoomViewer(by: ViewerZoom.step) } label: { zoomSymbol("plus.magnifyingglass") }
+                    .help("Zoom In")
+                    .disabled(zoom?.canZoomIn != true)
+            } else {
+                Button { model.columns = GridLayout.zoomed(model.columns, by: 1) } label: { zoomSymbol("minus.magnifyingglass") }
+                    .help("Zoom Out")
+                    .disabled(model.columns >= Self.levels.last!)
+                Button { model.columns = GridLayout.zoomed(model.columns, by: -1) } label: { zoomSymbol("plus.magnifyingglass") }
+                    .help("Zoom In")
+                    .disabled(model.columns <= Self.levels.first!)
+            }
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 10)  // room inside the toolbar's capsule, as in the action capsule
@@ -85,6 +112,20 @@ struct LibraryToolbar: ToolbarContent {
         return Binding(
             get: { Double(last - (Self.levels.firstIndex { $0 >= model.columns } ?? last)) },
             set: { model.columns = Self.levels[max(0, min(last, last - Int($0.rounded())))] })
+    }
+
+    /// The viewer's magnification as the slider's position; set, it zooms around the visible centre.
+    private var viewerZoom: Binding<Double> {
+        Binding(
+            get: { model.viewerZoom?.position ?? 0 },
+            set: { position in
+                if let zoom = model.viewerZoom { model.zoomViewer?(zoom.magnification(at: position)) }
+            })
+    }
+
+    /// As ⌘+ / ⌘−.
+    private func zoomViewer(by factor: CGFloat) {
+        if let zoom = model.viewerZoom { model.zoomViewer?(zoom.magnification * factor) }
     }
 
     private var isFiltering: Bool {

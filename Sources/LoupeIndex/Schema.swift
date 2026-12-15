@@ -176,6 +176,32 @@ enum Schema {
             // The name the photo's sidecar gives the face (people named in Apple Photos), set when it is scanned.
             try db.execute(sql: "ALTER TABLE face ADD COLUMN sourceName TEXT")
         }
+        migrator.registerMigration("v12") { db in
+            // upload_state per upload folder (its real path), with where the copy is, what it looked like when Loupe
+            // left it, whether Loupe made it (or only found it there), when the provider confirmed it, and whether it
+            // was made online-only. Older rows don't say which folder they are from: '' until a pass takes them over.
+            try db.execute(sql: """
+                CREATE TABLE upload_state_new (
+                    folder TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    modified DOUBLE NOT NULL,
+                    uploadedAt DOUBLE NOT NULL,
+                    cloudPath TEXT NOT NULL,
+                    cloudSize INTEGER NOT NULL,
+                    cloudModified DOUBLE NOT NULL,
+                    isOurs BOOLEAN NOT NULL,
+                    confirmedAt DOUBLE,
+                    isEvicted BOOLEAN NOT NULL DEFAULT 0,
+                    PRIMARY KEY (folder, path)
+                );
+                INSERT INTO upload_state_new
+                    (folder, path, size, modified, uploadedAt, cloudPath, cloudSize, cloudModified, isOurs)
+                    SELECT '', path, size, modified, uploadedAt, path, size, modified, 1 FROM upload_state;
+                DROP TABLE upload_state;
+                ALTER TABLE upload_state_new RENAME TO upload_state;
+                """)
+        }
         return migrator
     }
 

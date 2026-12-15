@@ -14,6 +14,7 @@ struct ZoomableImageView: NSViewRepresentable {
         let view = ZoomScrollView()
         view.onZoomBeyondFit = { [weak viewer] in viewer?.requestFullResolution() }
         view.contextMenu = { [weak viewer] in viewer?.contextMenu() }
+        view.onZoomChange = { [weak viewer] in viewer?.zoomChanged($0) }
         viewer.zoomView = view
         return view
     }
@@ -31,6 +32,8 @@ final class ZoomScrollView: NSScrollView {
     var onZoomBeyondFit: (() -> Void)?
     /// The photo's context menu (the grid's), on a right-click.
     var contextMenu: (() -> NSMenu?)?
+    /// Called whenever the magnification or its range changes, so the toolbar's zoom slider follows.
+    var onZoomChange: ((ViewerZoom) -> Void)?
 
     private let imageView = ImageLayerView()
     private var pixelSize = CGSize(width: 1, height: 1)
@@ -81,6 +84,7 @@ final class ZoomScrollView: NSScrollView {
         minMagnification = fit
         maxMagnification = max(4, fit)
         if isAtFit { magnification = fit }
+        reportZoom()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -110,11 +114,20 @@ final class ZoomScrollView: NSScrollView {
     var imageFlightRect: CGRect? { imageView.flightRect(imageView.bounds) }
 
     /// ⌘+ / ⌘−: steps around the visible center.
-    func zoom(by factor: CGFloat) {
-        let target = min(maxMagnification, max(minMagnification, magnification * factor))
+    func zoom(by factor: CGFloat) { zoom(to: magnification * factor) }
+
+    /// The toolbar's zoom slider and − / + buttons: zooms around the visible center, like ⌘+ / ⌘−.
+    func zoom(to target: CGFloat) {
+        let target = min(maxMagnification, max(minMagnification, target))
         let visible = contentView.documentVisibleRect
         setMagnification(target, centeredAt: CGPoint(x: visible.midX, y: visible.midY))
         magnificationChanged()
+    }
+
+    /// While pinching, so the toolbar's slider moves along (the end of the pinch is `liveMagnifyEnded`).
+    override func magnify(with event: NSEvent) {
+        super.magnify(with: event)
+        reportZoom()
     }
 
     @objc private func liveMagnifyEnded(_ note: Notification) { magnificationChanged() }
@@ -123,6 +136,38 @@ final class ZoomScrollView: NSScrollView {
         let fit = fitMagnification
         isAtFit = abs(magnification - fit) < 0.001
         if magnification > fit + 0.001 { onZoomBeyondFit?() }
+        reportZoom()
+    }
+
+    private func reportZoom() {
+        onZoomChange?(ViewerZoom(magnification: magnification, fit: fitMagnification, maximum: maxMagnification))
+    }
+}
+
+/// The viewer's magnification and its range, mirrored on `AppModel.viewerZoom` for the toolbar's zoom slider.
+struct ViewerZoom: Equatable {
+    var magnification: CGFloat
+    /// Shows the whole image; never above 100 %.
+    var fit: CGFloat
+    var maximum: CGFloat
+
+    /// One step of ⌘+ (⌘− divides by it), also the toolbar's − / + buttons.
+    static let step: CGFloat = 1.25
+
+    var canZoomOut: Bool { magnification > fit + 0.001 }
+    var canZoomIn: Bool { magnification < maximum - 0.001 }
+
+    /// The slider's position, 0 at fit to 1 at the maximum. Logarithmic, so every stretch of the slider zooms by the
+    /// same factor.
+    var position: Double {
+        guard maximum > fit else { return 0 }
+        return Double(min(1, max(0, log(magnification / fit) / log(maximum / fit))))
+    }
+
+    /// The magnification at slider `position` (0…1); the inverse of `position`.
+    func magnification(at position: Double) -> CGFloat {
+        guard maximum > fit else { return fit }
+        return fit * pow(maximum / fit, CGFloat(min(1, max(0, position))))
     }
 }
 

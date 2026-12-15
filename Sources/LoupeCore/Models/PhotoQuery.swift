@@ -39,9 +39,25 @@ public struct PhotoQuery: Hashable, Sendable {
         /// The photos matching a smart album's rules.
         case smartAlbum(SmartAlbum)
     }
-    public enum KindFilter: Hashable, Sendable { case any, hasRaw, withoutRaw, videos, lightCraftEdited }
-    public enum SortField: Hashable, Sendable { case captureDate, added, name, rating, edited }
+    public enum KindFilter: String, Codable, Hashable, Sendable {
+        case any, hasRaw, withoutRaw, videos, lightCraftEdited
+    }
+    public enum SortField: String, Codable, Hashable, Sendable { case captureDate, added, name, rating, edited }
     public enum Grouping: Hashable, Sendable { case none, day, month, year }
+    public struct SortOrder: Codable, Hashable, Sendable {
+        public var field: SortField
+        public var ascending: Bool
+    }
+    /// The toolbar's filters and sort: the part of the query that is remembered between launches.
+    public struct ViewSettings: Codable, Hashable, Sendable {
+        public var minRating: Int
+        public var kind: KindFilter
+        public var camera: String?
+        public var lens: String?
+        public var sort: SortField
+        public var ascending: Bool
+        public var sortBeforeEdited: SortOrder?
+    }
 
     public var scope: Scope
     public var searchText = ""
@@ -51,19 +67,40 @@ public struct PhotoQuery: Hashable, Sendable {
     public var lens: String?
     public var sort: SortField = .captureDate
     public var ascending = true
+    /// In Recently Edited: the sort to return to when leaving it.
+    public private(set) var sortBeforeEdited: SortOrder?
     public var grouping: Grouping = .none
 
     public init(scope: Scope = .all) { self.scope = scope }
 
+    public var viewSettings: ViewSettings {
+        get {
+            ViewSettings(
+                minRating: minRating, kind: kind, camera: camera, lens: lens, sort: sort, ascending: ascending,
+                sortBeforeEdited: sortBeforeEdited)
+        }
+        set {
+            (minRating, kind, camera, lens) = (newValue.minRating, newValue.kind, newValue.camera, newValue.lens)
+            (sort, ascending, sortBeforeEdited) = (newValue.sort, newValue.ascending, newValue.sortBeforeEdited)
+        }
+    }
+
     /// Shows `scope` (a sidebar item was picked). Recently Edited starts newest edit first; leaving it restores the
-    /// default sort, as the edit time means nothing elsewhere. Any other switch keeps the user's sort.
+    /// sort from before, as the edit time means nothing elsewhere. Any other switch keeps the user's sort.
     public mutating func select(_ scope: Scope) {
         let wasEdited = if case .recentlyEdited = self.scope { true } else { false }
         self.scope = scope
         if case .recentlyEdited = scope {
-            if !wasEdited { (sort, ascending) = (.edited, false) }
-        } else if sort == .edited {
-            (sort, ascending) = (.captureDate, true)
+            if !wasEdited {
+                sortBeforeEdited = SortOrder(field: sort, ascending: ascending)
+                (sort, ascending) = (.edited, false)
+            }
+        } else {
+            if sort == .edited {
+                let before = sortBeforeEdited ?? SortOrder(field: .captureDate, ascending: true)
+                (sort, ascending) = (before.field, before.ascending)
+            }
+            sortBeforeEdited = nil
         }
     }
 }

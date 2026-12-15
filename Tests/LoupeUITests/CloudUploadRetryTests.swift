@@ -1,0 +1,158 @@
+import Foundation
+import LoupeCore
+import LoupeFeatures
+import LoupeIndex
+import LoupeTestSupport
+import Testing
+@testable import LoupeUI
+
+private final class MemoryPreferences: PreferenceStore, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+    func string(forKey key: String) -> String? { values[key] as? String }
+    func bool(forKey key: String) -> Bool? { values[key] as? Bool }
+    func set(_ value: String?, forKey key: String) { values[key] = value }
+    func set(_ value: Bool, forKey key: String) { values[key] = value }
+}
+
+/// A plain folder on a volume whose free space the test sets.
+private final class FakeVolume: CloudProvider, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isFull: Bool
+    init(isFull: Bool) { self.isFull = isFull }
+    func free() { lock.withLock { isFull = false } }
+    func tracksUploads(_ folder: URL) -> Bool { false }
+    func isUploaded(_ file: URL) -> Bool { false }
+    func evict(_ file: URL) throws {}
+    func freeSpace(at folder: URL) -> Int64? { lock.withLock { isFull ? 0 : .max } }
+}
+
+/// A paused upload goes on by itself.
+@MainActor @Suite struct CloudUploadRetryTests {
+    private let lib: TestLibrary
+    private let dir: URL
+    private let cloud: URL
+    private let volume: FakeVolume
+
+    init() throws {
+        lib = try TestLibrary()
+        try lib.addJPEG("IMG_1.jpg")
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("loupe-retry-\(UUID().uuidString)")
+        cloud = dir.appendingPathComponent("cloud")
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        volume = FakeVolume(isFull: true)
+    }
+
+    /// A model whose library is open; `retry` is how long it waits after a pause.
+    private func openModel(retry: Duration) async throws -> AppModel {
+        let preferences = MemoryPreferences()
+        preferences.set(
+            String(decoding: try JSONEncoder().encode(LibrarySettings(rootPath: lib.root.path)), as: UTF8.self),
+            forKey: AppModel.settingsKey)
+        let model = AppModel(preferences: preferences, rootOverride: nil, supportDirectory: dir, cacheDirectory: dir)
+        model.uploadProvider = volume
+        model.uploadRetryDelay = retry
+        model.uploadAwake = KeepAwake(power: FakePower(), reason: "test")
+        var settings = model.settings
+        settings.editMarkers.append("_test")  // opens the library, as `launch()` does
+        model.updateSettings(settings)
+        try await wait { model.library != nil && !model.isScanning }
+        return model
+    }
+
+    private func wait(_ condition: () -> Bool) async throws {
+        for _ in 0..<1500 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(condition())
+    }
+
+    private func report(_ model: AppModel) -> CloudUploadReport? {
+        if case .finished(let report, _) = model.uploadStatus { report } else { nil }
+    }
+
+    private var isCopied: Bool { FileManager.default.fileExists(atPath: cloud.appendingPathComponent("IMG_1.jpg").path) }
+
+    @Test func aPausedPassTriesAgainAndFinishes() async throws {
+        let model = try await openModel(retry: .milliseconds(300))
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.paused == .lowDiskSpace }
+        #expect(model.uploadRetry != nil && !isCopied)
+        volume.free()
+        try await wait { report(model)?.uploaded == 1 }
+        #expect(report(model)?.paused == nil && isCopied)
+        #expect(model.uploadRetry == nil)  // a finished pass schedules none
+        await model.library?.stop()
+    }
+
+    @Test func theSpeedLimitIsSavedForAllLibraries() throws {
+        let preferences = MemoryPreferences()
+        func makeModel(_ root: String) -> AppModel {
+            AppModel(preferences: preferences, rootOverride: root, supportDirectory: dir, cacheDirectory: dir)
+        }
+        let model = makeModel("/a")
+        #expect(model.uploadSpeed == 5 && model.uploadSpeedLimit.bytesPerSecond == 5_000_000)
+        model.setUploadSpeed(2)
+        #expect(model.uploadSpeedLimit.bytesPerSecond == 2_000_000)  // what a running pass reads
+        #expect(makeModel("/b").uploadSpeedLimit.bytesPerSecond == 2_000_000)
+        model.setUploadSpeed(0)
+        let next = makeModel("/b")
+        #expect(next.uploadSpeed == 0 && next.uploadSpeedLimit.bytesPerSecond == nil)
+    }
+
+    @Test func aMissingFolderIsTriedAgain() async throws {
+        volume.free()
+        try FileManager.default.removeItem(at: cloud)
+        let model = try await openModel(retry: .milliseconds(300))
+        model.setUploadFolder(cloud)
+        try await wait { if case .unavailable = model.uploadStatus { true } else { false } }
+        #expect(model.uploadStatusText.contains("tries again in 15 minutes"))
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        try await wait { report(model)?.uploaded == 1 }
+        #expect(model.uploadRetry == nil)
+
+        // A folder inside the library stays wrong, however often it is tried.
+        let inside = lib.url("Backup")
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        model.setUploadFolder(inside)
+        try await wait { if case .unavailable = model.uploadStatus { true } else { false } }
+        #expect(model.uploadRetry == nil && !model.uploadStatusText.contains("tries again"))
+        await model.library?.stop()
+    }
+
+    @Test func turningOffCancelsTheRetry() async throws {
+        let model = try await openModel(retry: .seconds(1))
+        model.setUploadFolder(cloud)
+        try await wait { model.uploadRetry != nil }
+        let retry = try #require(model.uploadRetry)
+        model.setUploadFolder(nil)
+        #expect(retry.isCancelled && model.uploadRetry == nil)
+        await retry.value
+        #expect(model.uploadTask == nil && model.uploadStatus == .off)
+        await model.library?.stop()
+    }
+
+    @Test func anotherLibraryCancelsTheRetry() async throws {
+        let model = try await openModel(retry: .seconds(1))
+        model.setUploadFolder(cloud)
+        try await wait { model.uploadRetry != nil }
+        let retry = try #require(model.uploadRetry)
+        let other = try TestLibrary()
+        model.updateSettings(LibrarySettings(rootPath: other.root.path))
+        #expect(retry.isCancelled && model.uploadRetry == nil)
+        await retry.value
+        #expect(model.uploadTask == nil)
+        try await wait { model.library != nil && !model.isScanning }
+        await model.library?.stop()
+    }
+
+    @Test func anEarlierPassReplacesTheRetry() async throws {
+        let model = try await openModel(retry: .seconds(60))
+        model.setUploadFolder(cloud)
+        try await wait { model.uploadRetry != nil }
+        let retry = try #require(model.uploadRetry)
+        volume.free()
+        model.scheduleUpload()  // Upload Now
+        #expect(retry.isCancelled && model.uploadRetry == nil)
+        try await wait { report(model)?.uploaded == 1 }
+        #expect(model.uploadRetry == nil)
+        await model.library?.stop()
+    }
+}

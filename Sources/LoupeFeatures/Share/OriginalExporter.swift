@@ -18,6 +18,14 @@ public struct OriginalExporter: ShareExporter {
 
     static func canSetOrientation(_ file: URL) -> Bool { canStripLocation(file) }
 
+    /// For the menu: " (location kept, rotation not applied)", as it applies to originals that are shared as they are.
+    static func note(_ files: [(url: URL, kind: VersionKind, rotation: Int?)], removeLocation: Bool) -> String {
+        var notes: [String] = []
+        if removeLocation, files.contains(where: { !canStripLocation($0.url) }) { notes.append("location kept") }
+        if files.contains(where: { $0.rotation != nil && !canSetOrientation($0.url) }) { notes.append("rotation not applied") }
+        return notes.isEmpty ? "" : " (\(notes.joined(separator: ", ")))"
+    }
+
     public func export(_ file: URL, kind: VersionKind, rotation: Int?, removeLocation: Bool, into directory: URL) throws -> URL {
         let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

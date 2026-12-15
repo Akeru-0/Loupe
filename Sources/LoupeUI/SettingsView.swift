@@ -3,6 +3,8 @@ import LoupeCore
 import LoupeFeatures
 import SwiftUI
 
+enum SettingsTab { case general, `import`, faces, cloud, editing, sharing, updates }
+
 public struct SettingsView: View {
     var model: AppModel
     // `@State` is a macro in this SDK and its plugin ships only with Xcode, so the `State` values are spelled out.
@@ -23,19 +25,19 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        TabView {
-            Tab("General", systemImage: "gearshape") { page { librarySection } }
-            Tab("Import", systemImage: "square.and.arrow.down") {
+        TabView(selection: Binding(get: { model.settingsTab }, set: { model.settingsTab = $0 })) {
+            Tab("General", systemImage: "gearshape", value: SettingsTab.general) { page { librarySection } }
+            Tab("Import", systemImage: "square.and.arrow.down", value: SettingsTab.import) {
                 page {
                     ApplePhotosSection(model: model, importer: model.applePhotosImport)
                     cardsSection
                 }
             }
-            Tab("Faces", systemImage: "person.crop.square") { page { FacesSection(model: model, faceModel: model.faceModel) } }
-            Tab("Cloud", systemImage: "icloud") { page { cloudSection } }
-            Tab("Editing", systemImage: "pencil") { page { editingSection } }
-            Tab("Sharing", systemImage: "square.and.arrow.up") { page { sharingSection } }
-            Tab("Updates", systemImage: "arrow.down.circle") { page { UpdatesSection(model: model) } }
+            Tab("Faces", systemImage: "person.crop.square", value: SettingsTab.faces) { page { FacesSection(model: model, faceModel: model.faceModel) } }
+            Tab("Cloud", systemImage: "icloud", value: SettingsTab.cloud) { page { cloudSection } }
+            Tab("Editing", systemImage: "pencil", value: SettingsTab.editing) { page { editingSection } }
+            Tab("Sharing", systemImage: "square.and.arrow.up", value: SettingsTab.sharing) { page { sharingSection } }
+            Tab("Updates", systemImage: "arrow.down.circle", value: SettingsTab.updates) { page { UpdatesSection(model: model) } }
         }
         .frame(width: 560)
     }
@@ -128,7 +130,7 @@ public struct SettingsView: View {
             }
             if model.uploadFolder != nil {
                 HStack {
-                    Text(uploadStatusText)
+                    Text(model.uploadStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -137,19 +139,65 @@ public struct SettingsView: View {
                         .disabled(isUploading)
                 }
             }
-            Text("Pick a folder your sync app uploads: iCloud Drive, Dropbox, Google Drive, OneDrive or a NAS share. "
-                + "Every photo is copied there into its album's folder and checked byte for byte; photos that "
-                + "fail show in Unable to Upload. Deleting a photo in Loupe doesn't delete its upload.")
+            Picker("Upload speed", selection: Binding(get: { model.uploadSpeed }, set: { model.setUploadSpeed($0) })) {
+                ForEach(AppModel.uploadSpeeds, id: \.self) { Text($0 == 0 ? "No limit" : "\($0) MB/s").tag($0) }
+            }
+            Text("Loupe spaces out its copies to stay near this on average. A large video can briefly go faster.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("Pick a folder your sync app uploads: iCloud Drive, Nextcloud, Dropbox, Google Drive, OneDrive or a NAS "
+                + "share. Every photo is copied there into its album's folder and checked byte for byte; photos that "
+                + "fail show in Unable to Upload. Once the cloud confirms a copy, it is made online-only to save space; "
+                + "your originals stay on this Mac. This is a copy, not a sync: deleting a photo in Loupe doesn't delete "
+                + "its upload, and changes in the cloud don't come back. While it uploads, a Mac that is plugged in "
+                + "doesn't go to sleep by itself.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var sharingSection: some View {
+    @ViewBuilder private var sharingSection: some View {
         Section("Sharing") {
             Toggle("Remove location when sharing", isOn: removeLocation.projectedValue)
                 .onChange(of: removeLocation.wrappedValue) { _, on in SharePreferences.removeLocation = on }
         }
+        Section("Cloud Folders") {
+            ForEach(model.cloudFolders) { cloudFolderRow($0) }
+            Button("Add Folder…") { Task { await model.addCloudFolder() } }
+            Text("Photos are copied here; the folder's own app uploads them. Removing a folder only removes it from "
+                + "Loupe.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        NextcloudSection(model: model, nextcloud: model.nextcloud)
+    }
+
+    private func cloudFolderRow(_ folder: CloudFolder) -> some View {
+        func setting<Value>(_ key: WritableKeyPath<CloudFolder, Value>) -> Binding<Value> {
+            Binding {
+                (model.cloudFolders.first { $0.id == folder.id } ?? folder)[keyPath: key]
+            } set: { value in
+                // On top of what is saved now, so an edit never puts back another control's older value.
+                guard var current = model.cloudFolders.first(where: { $0.id == folder.id }) else { return }
+                current[keyPath: key] = value
+                model.updateCloudFolder(current)
+            }
+        }
+        return VStack(alignment: .leading) {
+            HStack {
+                TextField("Name", text: setting(\.name))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                Button("Remove") { model.removeCloudFolder(folder) }
+            }
+            Picker("Size", selection: setting(\.size)) {
+                Text("Original").tag(CloudFolder.Size.original)
+                Text("High Quality").tag(CloudFolder.Size.hq)
+                Text("Small").tag(CloudFolder.Size.small)
+            }
+            Toggle("Remove location", isOn: setting(\.removeLocation))
+        }
+        .help(folder.path)
     }
 
     private func lines(_ text: Binding<String>) -> some View {
@@ -171,21 +219,6 @@ public struct SettingsView: View {
     }
 
     private var isUploading: Bool { if case .running = model.uploadStatus { true } else { false } }
-
-    private var uploadStatusText: String {
-        switch model.uploadStatus {
-        case .off: return ""
-        case .running(let done, let total):
-            return total == 0 ? "Checking what to upload…" : "Uploading… \(done.formatted()) of \(total.formatted()) files checked"
-        case .finished(let report, let at):
-            var text = report.failed == 0 ? "Up to date" : "\(report.failed.formatted()) files couldn't be uploaded (see Unable to Upload)"
-            if report.uploaded > 0 { text += " · \(report.uploaded.formatted()) uploaded" }
-            text += " · \(at.formatted(date: .omitted, time: .shortened))"
-            if let first = report.firstFailure { text += "\n" + first }
-            return text
-        case .unavailable(let message): return message
-        }
-    }
 
     private func chooseUploadFolder() {
         let panel = NSOpenPanel()

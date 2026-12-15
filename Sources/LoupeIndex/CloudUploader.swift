@@ -11,6 +11,52 @@ public struct CloudUploadReport: Sendable, Equatable {
     public var total = 0
     /// The first failure's reason, for the settings.
     public var firstFailure: String?
+    /// Why the pass stopped early; the next one continues where it stopped.
+    public var paused: CloudUploadPause?
+    /// The first refusal to make a copy online-only: error domains and codes, no path. Not a failure.
+    public var evictionRefusal: String?
+    /// Loupe's confirmed copies that are still on this Mac; later passes try them again.
+    public var notEvicted = 0
+
+    public init() {}
+}
+
+public enum CloudUploadPause: Error, Sendable {
+    case lowDiskSpace
+    /// The folder's app hasn't confirmed an upload for a long time: closed, offline, or the cloud is full.
+    case noConfirmation
+}
+
+public struct CloudUploadProgress: Sendable, Equatable {
+    public var done: Int
+    public var total: Int
+    /// Waiting for the folder's app to confirm what was copied.
+    public var isWaiting: Bool
+    /// When this pass last copied a file or had one confirmed.
+    public var lastProgress: Date?
+
+    public init(done: Int, total: Int, isWaiting: Bool = false) {
+        self.done = done
+        self.total = total
+        self.isWaiting = isWaiting
+    }
+}
+
+public struct CloudUploadLimits: Sendable {
+    /// At most this much is copied but not yet confirmed; one larger file may go alone.
+    public var maxBytes: Int64 = 1_000_000_000
+    public var maxFiles = 200
+    /// Kept free on the upload folder's volume.
+    public var reserve: Int64 = 10_000_000_000
+    /// Without a confirmation for this long, the pass pauses. A large file gets the time it needs at `slowestUpload`.
+    public var stallTimeout: Duration = .seconds(600)
+    /// Bytes per second.
+    public var slowestUpload: Double = 250_000
+    public var pollInterval: Duration = .seconds(2)
+    /// Between tries to make copies online-only that were refused.
+    public var evictionRetryDelay: Duration = .seconds(5)
+    /// Temp files an interrupted pass left are removed after this many seconds.
+    public var staleTempAge: TimeInterval = 86_400
 
     public init() {}
 }
@@ -19,6 +65,9 @@ public enum CloudUploadError: LocalizedError {
     case folderUnavailable(URL)
     case folderOverlapsLibrary(URL)
     case copyMismatch(String)
+
+    /// The folder may come back: its drive isn't connected, or its app isn't running.
+    public var isFolderUnavailable: Bool { if case .folderUnavailable = self { true } else { false } }
 
     public var errorDescription: String? {
         switch self {
@@ -32,77 +81,88 @@ public enum CloudUploadError: LocalizedError {
     }
 }
 
-/// Uploads the library to the cloud through a folder a sync app uploads (iCloud Drive, Dropbox, Google Drive,
-/// OneDrive, a mounted NAS share): every file, sidecars too, is copied there under the same root-relative path,
-/// via a temp name and verified by SHA-256 before it replaces what is there. What was copied is remembered by size
-/// and modification time (`upload_state`), so a pass copies only new and changed files; failures are recorded per
-/// file (`upload_failure`, which Unable to Upload lists) and retried by the next pass. Nothing is ever deleted from
-/// the folder: removing a photo here leaves its upload in place.
+/// The upload speed the user allows. It may change during a pass.
+public final class CloudUploadSpeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var limit: Double?
+
+    public init(bytesPerSecond: Double?) { limit = bytesPerSecond }
+
+    /// nil: no limit.
+    public var bytesPerSecond: Double? {
+        get { lock.withLock { limit } }
+        set { lock.withLock { limit = newValue } }
+    }
+}
+
+/// The time a pass goes by. It doesn't run while the Mac sleeps. Tests use a fake one.
+struct CloudUploadTime: Sendable {
+    var now: @Sendable () -> Duration
+    var sleep: @Sendable (Duration) async throws -> Void
+
+    static func system() -> CloudUploadTime {
+        let clock = SuspendingClock(), start = clock.now
+        return CloudUploadTime(now: { clock.now - start }, sleep: { try await Task.sleep(for: $0) })
+    }
+}
+
+/// Uploads the library to the cloud through a folder a sync app uploads (iCloud Drive, Nextcloud, Dropbox, a mounted
+/// NAS share): every file, sidecars too, is copied there under the same root-relative path, via a temp name and
+/// verified by SHA-256 before it gets its own. What was copied is remembered per upload folder by size and modification
+/// time (`upload_state`), so a pass copies only new and changed files; failures are recorded per file
+/// (`upload_failure`, which Unable to Upload lists) and retried by the next pass.
+///
+/// Where the folder's app confirms uploads, only a batch is copied ahead of them, and Loupe's confirmed copies are made
+/// online-only, so a library larger than the free space fits. A file Loupe didn't put there is never replaced: the photo
+/// goes next to it as "IMG_1 (2).jpg". Nothing is ever deleted from the folder: removing a photo here leaves its upload
+/// in place.
+///
+/// The folder's app does the uploading, so a speed limit spaces out the copies.
 public final class CloudUploader: Sendable {
     private let index: LibraryIndex
     private let root: URL
     private let destination: URL
+    private let provider: any CloudProvider
+    private let limits: CloudUploadLimits
+    private let speed: CloudUploadSpeed
+    private let time: CloudUploadTime
 
-    public init(index: LibraryIndex, root: URL, destination: URL) {
+    public convenience init(
+        index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider = SystemCloudProvider(),
+        limits: CloudUploadLimits = CloudUploadLimits(), speed: CloudUploadSpeed = CloudUploadSpeed(bytesPerSecond: nil)
+    ) {
+        self.init(
+            index: index, root: root, destination: destination, provider: provider, limits: limits, speed: speed,
+            time: .system())
+    }
+
+    init(
+        index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider, limits: CloudUploadLimits,
+        speed: CloudUploadSpeed, time: CloudUploadTime
+    ) {
+        self.speed = speed
+        self.time = time
         self.index = index
         self.root = root
         self.destination = destination
+        self.provider = provider
+        self.limits = limits
     }
 
     /// Throws only for an unusable folder (nothing is recorded per file then) or cancellation. Runs off the caller's
     /// actor.
-    @concurrent public func run(progress: @Sendable (_ done: Int, _ total: Int) -> Void = { _, _ in }) async throws -> CloudUploadReport {
-        try checkDestination()
-        let files = try listFiles()
-        let uploaded = try await index.dbPool.read { db in
-            var out: [String: (size: Int64, modified: Double)] = [:]
-            for row in try Row.fetchAll(db, sql: "SELECT path, size, modified FROM upload_state") {
-                out[row["path"]] = (row["size"], row["modified"])
-            }
-            return out
-        }
-        var report = CloudUploadReport()
-        report.total = files.count
-        for (i, file) in files.enumerated() {
-            try Task.checkCancellation()
-            defer { progress(i + 1, files.count) }
-            let source = Self.url(file.path, under: root)
-            guard let stamp = FileHash.stamp(source) else { continue }  // gone since it was indexed: no failure
-            if let last = uploaded[file.path], last.size == stamp.size, last.modified == stamp.modified { continue }
-            do {
-                try copyVerified(source, to: Self.url(file.path, under: destination))
-                try await index.dbPool.write { db in
-                    try db.execute(
-                        sql: "INSERT OR REPLACE INTO upload_state(path, size, modified, uploadedAt) VALUES (?, ?, ?, ?)",
-                        arguments: [file.path, stamp.size, stamp.modified, Date().timeIntervalSince1970])
-                    try db.execute(sql: "DELETE FROM upload_failure WHERE path = ?", arguments: [file.path])
-                }
-                report.uploaded += 1
-            } catch {
-                if error is CancellationError { throw error }
-                let message = error.localizedDescription
-                try? await index.dbPool.write { db in
-                    try db.execute(
-                        sql: "INSERT OR REPLACE INTO upload_failure(path, photoId, message, failedAt) VALUES (?, ?, ?, ?)",
-                        arguments: [file.path, file.photoID, message, Date().timeIntervalSince1970])
-                }
-                report.failed += 1
-                if report.firstFailure == nil { report.firstFailure = "\(source.lastPathComponent): \(message)" }
-            }
-        }
-        // Failures of files that are no longer in the library (moved, deleted) are moot.
-        let current = Set(files.map(\.path))
-        try await index.dbPool.write { db in
-            for path in try String.fetchAll(db, sql: "SELECT path FROM upload_failure") where !current.contains(path) {
-                try db.execute(sql: "DELETE FROM upload_failure WHERE path = ?", arguments: [path])
-            }
-        }
-        return report
+    @concurrent public func run(
+        progress: @escaping @Sendable (CloudUploadProgress) -> Void = { _ in }
+    ) async throws -> CloudUploadReport {
+        let folder = try checkDestination()
+        return try await CloudUploadPass(
+            index: index, root: root, destination: destination, folder: folder, provider: provider, limits: limits,
+            speed: speed, time: time, progress: progress
+        ).run()
     }
 
-    // MARK: - Steps
-
-    private func checkDestination() throws {
+    /// The folder's real path.
+    private func checkDestination() throws -> String {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDir), isDir.boolValue,
             let dest = Self.realPath(destination), let lib = Self.realPath(root)
@@ -111,54 +171,7 @@ public final class CloudUploader: Sendable {
         if dest == lib || dest.hasPrefix(lib + "/") || lib.hasPrefix(dest + "/") {
             throw CloudUploadError.folderOverlapsLibrary(destination)
         }
-    }
-
-    /// Every version and each photo's sidecar, root-relative, outside Recently Deleted.
-    private func listFiles() throws -> [(photoID: Int64, path: String)] {
-        let deleted = LibrarySettings.recentlyDeletedFolderName
-        let rows = try index.dbPool.read { db in
-            try Row.fetchAll(
-                db,
-                sql: """
-                    SELECT p.id, p.stem, v.path, v.isDisplay FROM version v JOIN photo p ON p.id = v.photoId \
-                    WHERE NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\') ORDER BY p.id, v.id
-                    """,
-                arguments: [deleted, LibraryIndex.escapeLike(deleted) + "/%"])
-        }
-        var files: [(photoID: Int64, path: String)] = []
-        var sidecarsDone = Set<Int64>()
-        for row in rows {
-            let id: Int64 = row["id"], path: String = row["path"], stem: String = row["stem"]
-            files.append((id, path))
-            guard sidecarsDone.insert(id).inserted else { continue }
-            let folder = (path as NSString).deletingLastPathComponent
-            let sidecar = folder.isEmpty ? stem + ".xmp" : folder + "/" + stem + ".xmp"
-            if FileManager.default.fileExists(atPath: Self.url(sidecar, under: root).path) { files.append((id, sidecar)) }
-        }
-        return files
-    }
-
-    /// Copies to a hidden temp name next to `target`, checks the bytes, then puts it in place (replacing an older
-    /// upload of the file).
-    private func copyVerified(_ source: URL, to target: URL) throws {
-        let fm = FileManager.default
-        let folder = target.deletingLastPathComponent()
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        let temp = folder.appendingPathComponent(".loupe-upload-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: temp) }
-        try fm.copyItem(at: source, to: temp)
-        guard try FileHash.sha256(of: source, uncached: true) == FileHash.sha256(of: temp, uncached: true) else {
-            throw CloudUploadError.copyMismatch(source.lastPathComponent)
-        }
-        if fm.fileExists(atPath: target.path) {
-            _ = try fm.replaceItemAt(target, withItemAt: temp)
-        } else {
-            try fm.moveItem(at: temp, to: target)
-        }
-    }
-
-    private static func url(_ relative: String, under base: URL) -> URL {
-        relative.split(separator: "/").reduce(base) { $0.appendingPathComponent(String($1)) }
+        return dest
     }
 
     private static func realPath(_ url: URL) -> String? {

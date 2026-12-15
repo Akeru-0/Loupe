@@ -1,3 +1,4 @@
+import LoupeFeatures
 import LoupeUI
 import Sparkle
 import SwiftUI
@@ -7,7 +8,7 @@ struct LoupeApp: App {
     private let model: AppModel
 
     init() {
-        model = AppModel()
+        model = AppModel(nextcloud: Nextcloud(secrets: KeychainSecrets()))
         // Only the installed app updates itself: a development build has no feed and isn't in an app bundle that
         // Sparkle could replace.
         if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {

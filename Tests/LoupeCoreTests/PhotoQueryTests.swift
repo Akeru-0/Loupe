@@ -15,7 +15,20 @@ import Testing
         q.select(.recentlyEdited(days: 7))  // same kind of scope: the user's order stays
         #expect(q.sort == .edited && q.ascending)
 
-        q.select(.all)  // edit time means nothing elsewhere: back to the default
-        #expect(q.scope == .all && q.sort == .captureDate && q.ascending)
+        q.select(.all)  // edit time means nothing elsewhere: back to the sort from before
+        #expect(q.scope == .all && q.sort == .rating && !q.ascending)
+    }
+
+    @Test func aSortPickedInRecentlyEditedIsKept() {
+        var q = PhotoQuery()
+        q.sort = .rating
+        q.select(.recentlyEdited(days: 30))
+        q.sort = .name
+        q.select(.all)
+        #expect(q.sort == .name && !q.ascending)
+
+        q.select(.recentlyEdited(days: 30))  // and is what the next visit returns to
+        q.select(.favorites)
+        #expect(q.sort == .name && !q.ascending)
     }
 }

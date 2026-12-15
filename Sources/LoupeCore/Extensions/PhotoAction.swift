@@ -29,12 +29,39 @@ public struct ActionSelection: Sendable {
     public func targetFiles() -> [URL] { targets().map(\.url) }
 }
 
+/// What protects a share link. Never stored.
+public struct LinkPassword: Sendable {
+    public var password: String
+    public var endDate: Date?
+
+    public init(password: String, endDate: Date?) {
+        self.password = password
+        self.endDate = endDate
+    }
+}
+
 /// Services the app offers to actions.
 @MainActor public protocol ActionContext: AnyObject {
     func share(_ urls: [URL])
     func log(_ message: String)
     func present(_ error: any Error)
     func chooseApplication() async -> URL?
+    /// The open library's folder, which cloud folders must stay out of.
+    var libraryRoot: URL? { get }
+    /// Asks for a folder and adds it to Share's cloud folders.
+    func addCloudFolder() async
+    func confirm(_ question: String, detail: String, button: String) async -> Bool
+    /// Asks for a link's password, and an end date: optional, or at most `maxDays` away if given. `problem` is why the
+    /// last answer wasn't accepted. Nil if cancelled.
+    func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword?
+    /// Puts links on the clipboard and shows `notice`. They are not logged.
+    func copyLink(_ text: String, notice: String)
+    /// Shows a message for a few seconds.
+    func notifyBriefly(_ message: String)
+    /// An action saved other settings for a cloud folder.
+    func cloudFoldersChanged()
+    /// Opens Settings ▸ Sharing.
+    func showSharingSettings()
 }
 
 public struct ActionMenuEntry: Identifiable {

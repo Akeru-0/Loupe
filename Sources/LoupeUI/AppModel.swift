@@ -72,7 +72,12 @@ public struct SidebarGroup: Identifiable, Sendable {
     /// Sidebar items shown before the current one, most recent last, for the toolbar's back button.
     private var backStack: [String] = []
     private var isGoingBack = false
-    public var query = PhotoQuery() { didSet { if query != oldValue { observeQuery() } } }
+    public var query = PhotoQuery() {
+        didSet {
+            if query != oldValue { observeQuery() }
+            if query.viewSettings != oldValue.viewSettings { saveViewSettings() }
+        }
+    }
     public var selection: Set<Int64> = [] { didSet { if selection != oldValue { reloadActionBar() } } }
     /// The photo the viewer shows. Close the viewer with `closeViewer()`; setting nil directly is a reset.
     public var viewerPhotoID: Int64? {
@@ -94,6 +99,12 @@ public struct SidebarGroup: Identifiable, Sendable {
     var viewerFocusedVersion: VersionRecord?
     /// The record of the photo the viewer shows (set by the viewer), for the title bar's date heading.
     var viewerPhoto: PhotoRecord?
+    /// The viewer's zoom while it shows a still (set by the viewer), for the toolbar's zoom slider; nil otherwise.
+    var viewerZoom: ViewerZoom?
+    /// Zooms the viewer's still to a magnification (set by the viewer while it is shown).
+    @ObservationIgnored var zoomViewer: (@MainActor (CGFloat) -> Void)?
+    /// Where the share window opens for the shared photos (set by the grid while it is shown); nil: none is on screen.
+    @ObservationIgnored var shareAnchor: (@MainActor () -> ShareAnchor?)?
     /// Settings ▸ Import ▸ Import from Apple Photos, and Settings ▸ Faces' downloadable recognition model.
     @ObservationIgnored private(set) lazy var applePhotosImport = ApplePhotosImport(supportDirectory: supportDirectory)
     @ObservationIgnored private(set) lazy var faceModel = FaceRecognitionModel(supportDirectory: supportDirectory)
@@ -110,8 +121,37 @@ public struct SidebarGroup: Identifiable, Sendable {
     /// Cloud upload (CloudUpload.swift): the synced folder per library root, and what the upload is doing.
     var uploadFoldersByRoot: [String: String] = [:]
     var uploadStatus: CloudUploadStatus = .off
+    /// The speed limit in MB/s, 0 for none (`setUploadSpeed`), and what a running pass reads it from.
+    var uploadSpeed = 5 {
+        didSet { uploadSpeedLimit.bytesPerSecond = uploadSpeed > 0 ? Double(uploadSpeed) * 1_000_000 : nil }
+    }
+    @ObservationIgnored let uploadSpeedLimit = CloudUploadSpeed(bytesPerSecond: 5_000_000)
     @ObservationIgnored var uploadTask: Task<Void, Never>?
+    @ObservationIgnored var cancelledUpload: Task<Void, Never>?
     @ObservationIgnored var uploadPending = false
+    /// The next try after a paused pass, once `uploadRetryDelay` has passed.
+    @ObservationIgnored var uploadRetry: Task<Void, Never>?
+    @ObservationIgnored var uploadRetryDelay: Duration = .seconds(15 * 60)
+    @ObservationIgnored var uploadProvider: any CloudProvider = SystemCloudProvider()
+    /// Held while an upload runs, and while a retry is worth staying awake for: `uploadAwakeLimit` without progress.
+    @ObservationIgnored var uploadAwake = KeepAwake(power: MacPower(), reason: "Loupe is backing up photos")
+    @ObservationIgnored var uploadAwakeLimit: Duration = .seconds(2 * 60 * 60)
+    /// When a file was last copied or confirmed, or the first try since began; nil once a pass has finished.
+    @ObservationIgnored var uploadLastProgress: Date?
+    /// Share's cloud folders as saved, for Settings; changed with the methods at the end.
+    private(set) var cloudFolders: [CloudFolder] = []
+    /// The connected Nextcloud, for Share's links.
+    public let nextcloud: Nextcloud
+    /// The open question for a link's password (`askLinkPassword`).
+    private(set) var linkPasswordRequest: LinkPasswordRequest?
+    /// Shown at the bottom of the window (`notifyBriefly`, `copyLink`).
+    private(set) var notice: String?
+    /// Sidebar items without photos (AlbumLinks.swift).
+    private(set) var emptyScopes: Set<PhotoQuery.Scope> = []
+    /// Settings' open tab, and how often it was asked to open (RootView opens it).
+    var settingsTab = SettingsTab.general
+    private(set) var settingsRequests = 0
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
     /// The Favorites folder's sync (FavoritesFolderSync.swift).
     @ObservationIgnored var favoritesTask: Task<Void, Never>?
     @ObservationIgnored var favoritesPending = false
@@ -192,6 +232,8 @@ public struct SidebarGroup: Identifiable, Sendable {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var openTask: Task<Void, Never>?
     @ObservationIgnored private var queryTask: Task<Void, Never>?
+    /// `photoSections` are the current query's (not yet right after it changed).
+    @ObservationIgnored private var hasQueryResults = false
     @ObservationIgnored private var sidebarTask: Task<Void, Never>?
     @ObservationIgnored private var sidebarRefreshPending = false
     @ObservationIgnored var observers: [any NSObjectProtocol] = []
@@ -205,10 +247,14 @@ public struct SidebarGroup: Identifiable, Sendable {
         preferences: any PreferenceStore = UserDefaultsStore.standard,
         rootOverride: String? = UserDefaults.standard.string(forKey: "LoupeRoot"),
         supportDirectory: URL = AppModel.defaultSupportDirectory,
-        cacheDirectory: URL = AppModel.defaultCacheDirectory
+        cacheDirectory: URL = AppModel.defaultCacheDirectory,
+        nextcloud: Nextcloud? = nil
     ) {
         var registry = FeatureRegistry()
         for feature in BuiltInFeatures.all { feature.register(in: &registry) }
+        let nextcloud = nextcloud ?? Nextcloud()  // one that keeps nothing: only the app uses the Keychain
+        ShareFeature.use(nextcloud, in: &registry)
+        self.nextcloud = nextcloud
         self.registry = registry
         self.preferences = preferences
         self.rootOverride = rootOverride
@@ -217,6 +263,13 @@ public struct SidebarGroup: Identifiable, Sendable {
         settings = Self.loadSettings(from: preferences)
         loadSidebarArrangement()
         loadUploadFolders()
+        loadUploadSpeed()
+        cloudFolders = CloudFolders.all(in: preferences)
+        nextcloud.foldersInUse = { [weak self] in
+            let folders = (self?.uploadFoldersByRoot.values.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? [],
+                           self?.cloudFolders.map { URL(fileURLWithPath: $0.path, isDirectory: true) } ?? [])
+            return folders
+        }
         restoreSession()
     }
 
@@ -284,6 +337,10 @@ public struct SidebarGroup: Identifiable, Sendable {
             MainActor.assumeIsolated { self?.reloadActionBar() }
         })
         startCardDetection()
+        Task {
+            await nextcloud.load()
+            if let problem = nextcloud.problem { log("Nextcloud: \(problem)") }
+        }
         openLibrary()
     }
 
@@ -296,6 +353,7 @@ public struct SidebarGroup: Identifiable, Sendable {
             preferences.set(String(decoding: data, as: UTF8.self), forKey: Self.settingsKey)
         }
         let after = effectiveSettings
+        if before.rootPath != after.rootPath { restoreViewSettings() }
         if before.rootPath != after.rootPath || before.editMarkers != after.editMarkers
             || before.excludedFolderNames != after.excludedFolderNames
         {
@@ -383,6 +441,7 @@ public struct SidebarGroup: Identifiable, Sendable {
 
     private func observeQuery() {
         queryTask?.cancel()
+        hasQueryResults = false
         guard let library else { return }
         let stream = library.index.observeSections(for: query)
         queryTask = Task { [weak self] in
@@ -390,6 +449,7 @@ public struct SidebarGroup: Identifiable, Sendable {
                 for try await sections in stream {
                     guard !Task.isCancelled else { return }
                     self?.photoSections = sections
+                    self?.hasQueryResults = true
                     self?.finishRestoringSession()
                 }
             } catch {
@@ -517,19 +577,23 @@ public struct SidebarGroup: Identifiable, Sendable {
                         errors.append("Sidebar \(section.title ?? section.id): \(error.localizedDescription)")
                     }
                 }
-                return (groups, (try? index.cameras()) ?? [], (try? index.lenses()) ?? [], errors)
+                return (groups, (try? index.cameras()) ?? [], (try? index.lenses()) ?? [], errors,
+                        Self.emptyScopes(groups, in: index))
             }.value
             guard let self else { return }
             sidebarTask = nil
             if gen == generation {
                 (sidebar, cameras, lenses) = (result.0, result.1, result.2)
+                emptyScopes = result.4
                 for message in result.3 { log(message) }
                 if let id = selectedItemID, let item = item(withID: id) {
                     // A renamed or new album selected before it was listed, or an album that became a group.
                     // (A person opened from People keeps their own view.)
                     if card(forItemID: id) == nil, openedFaceGroup == nil, query.scope != item.scope {
-                        query.scope = item.scope
+                        // While restoring, the sort is the saved one already.
+                        if restoringSession == nil { query.select(item.scope) } else { query.scope = item.scope }
                     }
+                    if hasQueryResults { finishRestoringSession() }  // the photos came in before the sidebar
                 } else if selectedItemID != nil, !sidebarRefreshPending {
                     selectedItemID = "library"
                 }
@@ -717,9 +781,14 @@ public struct SidebarGroup: Identifiable, Sendable {
     // MARK: - ActionContext
 
     public func share(_ urls: [URL]) {
-        guard !urls.isEmpty, let view = NSApp.keyWindow?.contentView else { return }
+        guard !urls.isEmpty else { return }
+        let picker = NSSharingServicePicker(items: urls)  // AppKit keeps it while it is shown
+        if viewerPhotoID == nil, let anchor = shareAnchor?() {
+            return picker.show(relativeTo: anchor.rect, of: anchor.view, preferredEdge: anchor.edge)
+        }
+        guard let view = NSApp.keyWindow?.contentView else { return }
         let anchor = NSRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
-        NSSharingServicePicker(items: urls).show(relativeTo: anchor, of: view, preferredEdge: .minY)
+        picker.show(relativeTo: anchor, of: view, preferredEdge: .minY)
     }
 
     public func log(_ message: String) {
@@ -744,5 +813,91 @@ public struct SidebarGroup: Identifiable, Sendable {
             panel.begin { continuation.resume(returning: $0) }
         }
         return response == .OK ? panel.url : nil
+    }
+
+    public var libraryRoot: URL? { library?.location.rootURL }
+
+    public func addCloudFolder() async {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        let clouds = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/CloudStorage", isDirectory: true)
+        if FileManager.default.fileExists(atPath: clouds.path) { panel.directoryURL = clouds }
+        panel.message = "Choose a folder to copy photos to, such as one your cloud's app uploads."
+        panel.prompt = "Add"
+        let response = await withCheckedContinuation { continuation in
+            panel.begin { continuation.resume(returning: $0) }
+        }
+        if response == .OK, let url = panel.url { addCloudFolder(url) }
+    }
+
+    public func confirm(_ question: String, detail: String, button: String) async -> Bool {
+        let alert = NSAlert()
+        alert.messageText = question
+        alert.informativeText = detail
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        // Without a window (another app is in front by now) it is a window of its own.
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return alert.runModal() == .alertFirstButtonReturn }
+        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+    }
+
+    public func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? {
+        answerLinkPassword(nil)  // one question at a time
+        return await withCheckedContinuation {
+            linkPasswordRequest = LinkPasswordRequest(maxDays: maxDays, problem: problem, answer: $0)
+        }
+    }
+
+    /// Closes the question; nil cancels.
+    func answerLinkPassword(_ answer: LinkPassword?) {
+        guard let request = linkPasswordRequest else { return }
+        linkPasswordRequest = nil
+        request.answer.resume(returning: answer)
+    }
+
+    public func copyLink(_ text: String, notice: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        notifyBriefly(notice)
+    }
+
+    public func notifyBriefly(_ message: String) {
+        noticeTask?.cancel()
+        notice = message
+        noticeTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            notice = nil
+        }
+    }
+
+    public func cloudFoldersChanged() { cloudFolders = CloudFolders.all(in: preferences) }
+
+    public func showSharingSettings() {
+        settingsTab = .sharing
+        settingsRequests += 1
+    }
+
+    /// Not a folder inside the library, or one containing it.
+    func addCloudFolder(_ url: URL) {
+        do {
+            try CloudFolderSender.checkOverlap(url, libraryRoot: URL(fileURLWithPath: effectiveSettings.rootPath, isDirectory: true))
+        } catch { return present(error) }
+        CloudFolders.add(url, in: preferences)
+        cloudFolders = CloudFolders.all(in: preferences)
+    }
+
+    func updateCloudFolder(_ folder: CloudFolder) {
+        CloudFolders.update(folder, in: preferences)
+        cloudFolders = CloudFolders.all(in: preferences)
+    }
+
+    func removeCloudFolder(_ folder: CloudFolder) {
+        CloudFolders.remove(folder, in: preferences)
+        cloudFolders = CloudFolders.all(in: preferences)
     }
 }

@@ -178,7 +178,27 @@ extension LibraryIndex {
         }
     }
 
-    static func fetchRows(db: Database, query q: PhotoQuery, now: Date) throws -> [Row] {
+    /// Whether each scope has any photo (cheap: stops at the first).
+    public func hasPhotos(in scopes: [PhotoQuery.Scope]) throws -> [Bool] {
+        try dbPool.read { db in
+            try scopes.map { scope in
+                let (sql, args) = Self.conditions(PhotoQuery(scope: scope), now: .now)
+                return try Bool.fetchOne(
+                    db, sql: "SELECT EXISTS (SELECT 1 FROM photo p WHERE \(sql))", arguments: StatementArguments(args)) ?? false
+            }
+        }
+    }
+
+    /// Imports: a version whose content was recorded as imported (matched through the hash cache, which keeps
+    /// absolute paths; `library_meta` has the root).
+    private static let importedAt = """
+        (SELECT MAX(r.importedAt) FROM version v \
+        JOIN file_hash h ON h.path = (SELECT value FROM library_meta WHERE key = 'root') || '/' || v.path \
+        JOIN import_record r ON r.sha256 = h.sha256 WHERE v.photoId = p.id)
+        """
+
+    /// The WHERE conditions on `p` for a query, and their arguments.
+    private static func conditions(_ q: PhotoQuery, now: Date) -> (sql: String, args: [any DatabaseValueConvertible]) {
         var clauses: [String] = []
         var args: [any DatabaseValueConvertible] = []
 
@@ -188,13 +208,6 @@ extension LibraryIndex {
         clauses.append(q.scope == .recentlyDeleted ? inDeleted : "NOT " + inDeleted)
         args.append(contentsOf: [deleted, escapeLike(deleted) + "/%"])
         if q.scope != .recentlyDeleted { clauses.append(q.scope == .hidden ? "p.isHidden = 1" : "p.isHidden = 0") }
-        // Imports: a version whose content was recorded as imported (matched through the hash cache, which keeps
-        // absolute paths; `library_meta` has the root).
-        let importedAt = """
-            (SELECT MAX(r.importedAt) FROM version v \
-            JOIN file_hash h ON h.path = (SELECT value FROM library_meta WHERE key = 'root') || '/' || v.path \
-            JOIN import_record r ON r.sha256 = h.sha256 WHERE v.photoId = p.id)
-            """
         switch q.scope {
         case .all, .hidden, .recentlyDeleted: break
         case .imports: clauses.append("\(importedAt) IS NOT NULL")
@@ -264,7 +277,11 @@ extension LibraryIndex {
         }
         if let camera = q.camera { clauses.append("p.cameraModel = ?"); args.append(camera) }
         if let lens = q.lens { clauses.append("p.lensModel = ?"); args.append(lens) }
+        return (clauses.joined(separator: " AND "), args)
+    }
 
+    static func fetchRows(db: Database, query q: PhotoQuery, now: Date) throws -> [Row] {
+        let (conditions, args) = conditions(q, now: now)
         let dir = q.ascending ? "ASC" : "DESC"
         var order: String
         switch q.sort {
@@ -276,9 +293,8 @@ extension LibraryIndex {
         }
         let imports = q.scope == .imports
         if imports { order = "importedAt DESC, " + order }  // newest import first, then the chosen sort
-        let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
         let columns = imports ? "p.id, p.captureDate, \(importedAt) AS importedAt" : "p.id, p.captureDate"
-        let sql = "SELECT \(columns) FROM photo p \(whereSQL) ORDER BY \(order), p.id ASC"
+        let sql = "SELECT \(columns) FROM photo p WHERE \(conditions) ORDER BY \(order), p.id ASC"
         return try GRDB.Row.fetchAll(db, sql: sql, arguments: StatementArguments(args)).map {
             let t: Double? = $0["captureDate"]
             let imported: Double? = imports ? $0["importedAt"] : nil

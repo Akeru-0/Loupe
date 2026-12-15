@@ -21,6 +21,16 @@ final class InMemoryPreferences: PreferenceStore, @unchecked Sendable {
     func log(_ message: String) { logs.append(message) }
     func present(_ error: any Error) { presented.append(error.localizedDescription) }
     func chooseApplication() async -> URL? { chosen }
+    var libraryRoot: URL?
+    var addCloudFolderCalls = 0
+    func addCloudFolder() async { addCloudFolderCalls += 1 }
+    func confirm(_ question: String, detail: String, button: String) async -> Bool { false }
+    func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? { nil }
+    func copyLink(_ text: String, notice: String) {}
+    func notifyBriefly(_ message: String) {}
+    var cloudFolderChanges = 0
+    func cloudFoldersChanged() { cloudFolderChanges += 1 }
+    func showSharingSettings() {}
 }
 
 final class Calls: @unchecked Sendable {

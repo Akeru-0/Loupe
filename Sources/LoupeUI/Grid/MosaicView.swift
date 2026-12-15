@@ -222,6 +222,14 @@ import LoupeMedia
         return first < last ? photos[first..<last].compactMap(\.date) : []
     }
 
+    /// The photos on screen (whole rows), in order.
+    var visibleTiles: [ShareAnchor.Tile] {
+        guard let visible = enclosingScrollView?.contentView.bounds, side > 0 else { return [] }
+        let first = max(0, Int(visible.minY / side)) * columns
+        let last = min(photos.count, Int(visible.maxY / side + 1) * columns)
+        return first < last ? (first..<last).map { .init(id: photos[$0].id, frame: frame(of: $0)) } : []
+    }
+
     /// Tiles on screen without their picture yet, and all tiles on screen (for the scroll benchmark).
     var emptyTiles: (empty: Int, shown: Int) {
         guard let visible = enclosingScrollView?.contentView.bounds else { return (0, 0) }

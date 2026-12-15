@@ -157,6 +157,8 @@ import SwiftUI
         imageFailed = false
         focusedVersion = version
         app.viewerFocusedVersion = version
+        // A still's zoom view reports its zoom (`zoomChanged`); anything else has none.
+        if !isStill { app.viewerZoom = nil }
         rebuildActionEntries()
         // Within one photo the previous version stays up until the new one is decoded; another photo starts blank.
         if !samePhoto { setImage(nil, version: nil) }
@@ -172,6 +174,12 @@ import SwiftUI
     }
 
     var isStill: Bool { focusedVersion.map { !Self.isMotion($0.kind) } ?? false }
+
+    /// From the zoom view, for the toolbar's zoom slider; a zoom view being taken down doesn't count.
+    func zoomChanged(_ zoom: ViewerZoom) {
+        let zoom = isStill ? zoom : nil
+        if app.viewerZoom != zoom { app.viewerZoom = zoom }
+    }
 
     /// The focused version's full size, for the zoom geometry.
     var pixelSize: CGSize {
@@ -346,8 +354,8 @@ import SwiftUI
         case .toggleViewer, .closeViewer: close()
         case .previous: navigate(-1)
         case .next: navigate(1)
-        case .zoomIn: if isStill { zoomView?.zoom(by: 1.25) }
-        case .zoomOut: if isStill { zoomView?.zoom(by: 0.8) }
+        case .zoomIn: if isStill { zoomView?.zoom(by: ViewerZoom.step) }
+        case .zoomOut: if isStill { zoomView?.zoom(by: 1 / ViewerZoom.step) }
         }
         return true
     }
@@ -438,7 +446,7 @@ import SwiftUI
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    private func rebuildActionEntries() {
+    func rebuildActionEntries() {
         guard let records, let photoID = records.photo.id, let version = focusedVersion, let root = app.library?.location.rootURL
         else {
             actionEntries = []
@@ -538,6 +546,7 @@ struct PhotoViewer: View {
             viewer.start()
             // Weak: the model outlives the viewer and must not keep it alive.
             model.viewerSnapshot = { [weak viewer = viewer] in viewer?.flightBack() }
+            model.zoomViewer = { [weak viewer = viewer] in viewer?.zoomView?.zoom(to: $0) }
         }
         .task {
             // Normally the first geometry change reveals the viewer; this is a backstop.
@@ -545,9 +554,14 @@ struct PhotoViewer: View {
             reveal()
         }
         .onChange(of: model.viewerPhotoID) { _, id in viewer.show(id) }
+        .onChange(of: model.cloudFolders) { viewer.rebuildActionEntries() }  // Share lists them
+        .onChange(of: model.nextcloud.links) { viewer.rebuildActionEntries() }  // and these
+        .onChange(of: model.nextcloud.account) { viewer.rebuildActionEntries() }
+        .onChange(of: model.nextcloud.privateFolder) { viewer.rebuildActionEntries() }
         .onChange(of: model.slideshow == nil) { _, ended in if !ended { viewer.player?.pause() } }  // no sound behind it
         .onDisappear {
             model.viewerSnapshot = nil
+            model.zoomViewer = nil
             viewer.stop()
         }
     }
@@ -635,7 +649,7 @@ private struct ViewerBottomBar: View {
 }
 
 /// A registry action entry as a button, a menu, or (with a default action and choices, like Edit) a split button.
-private struct ActionEntryView: View {
+struct ActionEntryView: View {
     let entry: ActionMenuEntry
     let run: (@escaping ActionPerform) -> Void
 

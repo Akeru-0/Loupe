@@ -1,19 +1,23 @@
 import Foundation
+import LoupeCore
 
 /// Where the user was when the app last ran, per library: the sidebar item, the zoom, the photo at the top of the
-/// grid and the photo open in the viewer. Saved as it changes, so a rebuild or a crash keeps it too; restored at
-/// launch once the item's photos are loaded.
+/// grid, the photo open in the viewer, and the filters and sort. Saved as it changes, so a rebuild or a crash keeps
+/// it too; restored at launch once the item's photos are loaded.
 extension AppModel {
     struct Session: Codable, Equatable {
         var item: String?
         var columns: Int?
         var topPhotoID: Int64?
         var viewerPhotoID: Int64?
+        /// Nil in sessions saved by older versions.
+        var viewSettings: PhotoQuery.ViewSettings?
     }
 
     private static let sessionsKey = "session.byLibrary"
 
-    /// At launch: the remembered item and zoom now; the scroll position and the viewer once the photos are in.
+    /// At launch: the remembered item, zoom, filters and sort now; the scroll position and the viewer once the
+    /// photos are in.
     func restoreSession() {
         guard let session = sessions[effectiveSettings.rootPath] else { return }
         restoringSession = session
@@ -21,6 +25,18 @@ extension AppModel {
         if let item = session.item { select(withoutHistory: item) }
         if let columns = session.columns, GridLayout.zoomLevels.contains(columns) { self.columns = columns }
         topPhotoID = session.topPhotoID
+        // After the item: picking one can change the sort.
+        if let settings = session.viewSettings { query.viewSettings = settings }
+        if session.item == nil { query.select(query.scope) }  // not in Recently Edited any more: not its sort either
+    }
+
+    /// Another library was chosen in Settings: its own filters and sort.
+    func restoreViewSettings() {
+        restoringSession = nil  // the other library's
+        var query = query
+        query.viewSettings = sessions[effectiveSettings.rootPath]?.viewSettings ?? PhotoQuery().viewSettings
+        query.select(query.scope)  // the item stays, so Recently Edited's sort may not fit it
+        self.query = query
     }
 
     /// Called with every batch of photos for the current query: the first one for the restored item finishes it.
@@ -46,8 +62,20 @@ extension AppModel {
         // Until the restore is done, what is on screen is not what the user left.
         guard restoringSession == nil else { return }
         let item = selectedItemID.flatMap { $0.hasPrefix("device:") ? nil : $0 }
+        store(Session(
+            item: item, columns: columns, topPhotoID: topPhotoID, viewerPhotoID: viewerPhotoID,
+            viewSettings: query.viewSettings))
+    }
+
+    /// The filters or sort changed. While restoring too: they are already the user's, the rest stays as saved.
+    func saveViewSettings() {
+        guard restoringSession != nil, var session = sessions[effectiveSettings.rootPath] else { return saveSession() }
+        session.viewSettings = query.viewSettings
+        store(session)
+    }
+
+    private func store(_ session: Session) {
         var all = sessions
-        let session = Session(item: item, columns: columns, topPhotoID: topPhotoID, viewerPhotoID: viewerPhotoID)
         guard all[effectiveSettings.rootPath] != session else { return }
         all[effectiveSettings.rootPath] = session
         if let data = try? JSONEncoder().encode(all) {

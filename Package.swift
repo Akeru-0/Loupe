@@ -42,7 +42,7 @@ let package = Package(
         .target(name: "LoupeTestSupport", dependencies: ["LoupeCore"]),
         .executableTarget(
             name: "Loupe",
-            dependencies: ["LoupeUI", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["LoupeUI", "LoupeFeatures", .product(name: "Sparkle", package: "Sparkle")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(name: "LoupeCoreTests", dependencies: ["LoupeCore"]),

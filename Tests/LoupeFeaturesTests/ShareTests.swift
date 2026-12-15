@@ -291,6 +291,137 @@ private let devRaw = URL(fileURLWithPath: #filePath)
         }
     }
 
+    // MARK: Cloud folders
+
+    /// One photo per file name, at the top of `dir`.
+    func selection(_ files: [(name: String, kind: VersionKind)]) -> ActionSelection {
+        var photos: [PhotoRecord] = [], versions: [Int64: [VersionRecord]] = [:]
+        for (i, file) in files.enumerated() {
+            let id = Int64(i + 1)
+            photos.append(PhotoRecord(id: id, locationId: "l", folderPath: "", stem: file.name, stemKey: file.name, addedDate: Date()))
+            versions[id] = [VersionRecord(photoId: id, path: file.name, kind: file.kind, size: 1, modified: Date(), isDisplay: true)]
+        }
+        return ActionSelection(photos: photos, versions: versions, root: dir)
+    }
+    func cloudFolder(_ name: String, in defaults: any PreferenceStore) throws -> CloudFolder {
+        let url = dir.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return CloudFolders.add(url, in: defaults)
+    }
+    func shareAction(_ defaults: any PreferenceStore) -> ShareAction {
+        ShareAction(exporters: [OriginalExporter(), JPEGExporter.highQuality, JPEGExporter.small], outputDirectory: out, defaults: defaults)
+    }
+
+    @Test func menuListsCloudFolders() throws {
+        let defaults = InMemoryPreferences()
+        let action = shareAction(defaults)
+        var a = try cloudFolder("A", in: defaults), b = try cloudFolder("B", in: defaults)
+        func entries(_ files: [(name: String, kind: VersionKind)]) throws -> [ActionMenuEntry] {
+            try #require(action.entries(for: selection(files)).first).children
+        }
+        /// Both folders' sizes; the saved one is ticked.
+        func titles(_ files: [(name: String, kind: VersionKind)]) throws -> [String] {
+            let folders = try entries(files).filter { [a.path, b.path].map { "share.cloud." + $0 }.contains($0.id) }
+            #expect(folders.map(\.title) == ["A", "B"] && folders.allSatisfy { $0.perform == nil })
+            return folders.map { folder in
+                folder.children.map { ($0.systemImage == "checkmark" ? "✓" : "") + $0.title }.joined(separator: ", ")
+            }
+        }
+        let plain = "✓Original, High Quality, Small"
+        #expect(try entries([("p.jpg", .jpeg)]).map(\.id) == [
+            "share.original", "share.hq", "share.small", "share.cloud.\(a.path)", "share.cloud.\(b.path)", "share.cloud.add",
+            "share.removeLocation",
+        ])
+        #expect(try titles([("p.jpg", .jpeg)]) == [plain, plain])
+
+        // The note follows the folder's own settings, not Share's Remove Location.
+        SharePreferences.setRemoveLocation(false, in: defaults)
+        a.size = .small
+        CloudFolders.update(a, in: defaults)
+        let small = "Original (location kept), High Quality, ✓Small"
+        let original = "✓Original (location kept), High Quality, Small"
+        #expect(try titles([("p.cr2", .raw)]) == [small, original])
+        #expect(try titles([("p.heic", .heic)]) == [small, original])
+        #expect(try titles([("p.jpg", .jpeg), ("p.mov", .video)]) == [
+            "Original (location kept), High Quality (location kept), ✓Small (location kept)",
+            "✓Original (location kept), High Quality (location kept), Small (location kept)",
+        ])
+        #expect(try entries([("p.mov", .video)]).first { $0.id == "share.cloud.\(a.path)" }?.children.allSatisfy(\.isEnabled) == true)
+        b.removeLocation = false
+        CloudFolders.update(b, in: defaults)
+        #expect(try titles([("p.mov", .video)]).last == plain)
+    }
+
+    @Test func sendingToACloudFolderLogsWhatWasCopied() async throws {
+        let defaults = InMemoryPreferences()
+        let folder = try cloudFolder("Cloud", in: defaults)
+        let context = FakeContext()
+        func send(_ names: [String]) async throws {
+            let entries = try #require(shareAction(defaults).entries(for: selection(names.map { ($0, .jpeg) })).first).children
+            try await entries.first { $0.id == "share.cloud.\(folder.path)" }?.children.first { $0.id.hasSuffix(".original") }?.perform?(context)
+        }
+        for (i, name) in ["a.jpg", "b.jpg", "c.jpg"].enumerated() { _ = try jpeg(name, 400 + i, 300) }
+        try await send(["a.jpg"])
+        try await send(["b.jpg", "c.jpg"])
+        try await send(["a.jpg", "b.jpg"])
+        #expect(context.logs == [
+            "1 photo copied to Cloud", "2 photos copied to Cloud", "0 photos copied to Cloud, 2 already there",
+        ])
+        #expect(context.presented.isEmpty)
+
+        try Data("junk".utf8).write(to: dir.appendingPathComponent("junk.jpg"))
+        _ = try jpeg("d.jpg", 410, 300)
+        try await send(["junk.jpg", "d.jpg", "a.jpg"])
+        #expect(context.logs.last == "1 photo copied to Cloud, 1 already there")
+        let message = try #require(context.presented.first)
+        #expect(message.hasPrefix("1 photo couldn't be copied to Cloud") && message.contains("junk.jpg"))
+
+        // Nothing arrived: only the error.
+        try await send(["junk.jpg"])
+        #expect(context.logs.count == 4 && context.presented.count == 2)
+
+        // The library root comes from the app.
+        context.libraryRoot = dir
+        await #expect(throws: CloudFolderError.self) { try await send(["a.jpg"]) }
+    }
+
+    /// The viewer keeps its menu entries, so a folder's settings can change after they were made.
+    @Test func sendingUsesTheFoldersCurrentSettings() async throws {
+        let defaults = InMemoryPreferences()
+        var folder = try cloudFolder("Cloud", in: defaults)
+        _ = try jpeg("a.jpg", 4000, 3000, gps: true)
+        let entries = try #require(shareAction(defaults).entries(for: selection([("a.jpg", .jpeg)])).first).children
+        (folder.name, folder.removeLocation) = ("Renamed", false)
+        CloudFolders.update(folder, in: defaults)
+        let context = FakeContext()
+        try await entries.first { $0.id == "share.cloud.\(folder.path)" }?.children.first { $0.title == "Original" }?.perform?(context)
+        #expect(context.logs == ["1 photo copied to Renamed"])
+        #expect(try props(URL(fileURLWithPath: folder.path).appendingPathComponent("a.jpg"))[kCGImagePropertyGPSDictionary] != nil)
+    }
+
+    @Test func aPickedSizeIsSentAndSaved() async throws {
+        let defaults = InMemoryPreferences()
+        let folder = try cloudFolder("Cloud", in: defaults), other = try cloudFolder("Other", in: defaults)
+        _ = try jpeg("a.jpg", 4000, 3000)
+        let context = FakeContext()
+        let entries = try #require(shareAction(defaults).entries(for: selection([("a.jpg", .jpeg)])).first).children
+        try await entries.first { $0.id == "share.cloud.\(folder.path)" }?.children.first { $0.title == "Small" }?.perform?(context)
+        #expect(try size(URL(fileURLWithPath: folder.path).appendingPathComponent("a.jpg")) == (2048, 1536))
+        #expect(CloudFolders.all(in: defaults).map(\.size) == [.small, .original] && context.cloudFolderChanges == 1)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: other.path).isEmpty)
+    }
+
+    @Test func addFolderOnlyAsksTheApp() async throws {
+        let defaults = InMemoryPreferences()
+        let context = FakeContext()
+        let entry = try #require(shareAction(defaults).entries(for: selection([("a.jpg", .jpeg)])).first?.children
+            .first { $0.id == "share.cloud.add" })
+        #expect(entry.title == "Add Folder…")
+        try await entry.perform?(context)
+        #expect(context.addCloudFolderCalls == 1 && context.logs.isEmpty && context.presented.isEmpty)
+        #expect(CloudFolders.all(in: defaults).isEmpty)
+    }
+
     @Test func removeLocationDefaultsOnAndPersists() {
         let defaults = InMemoryPreferences()
         #expect(SharePreferences.removeLocation(in: defaults))
@@ -331,4 +462,12 @@ private let devRaw = URL(fileURLWithPath: #filePath)
     func log(_ message: String) {}
     func present(_ error: any Error) { Issue.record(error) }
     func chooseApplication() async -> URL? { nil }
+    var libraryRoot: URL? { nil }
+    func addCloudFolder() async {}
+    func confirm(_ question: String, detail: String, button: String) async -> Bool { false }
+    func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? { nil }
+    func copyLink(_ text: String, notice: String) {}
+    func notifyBriefly(_ message: String) {}
+    func cloudFoldersChanged() {}
+    func showSharingSettings() {}
 }

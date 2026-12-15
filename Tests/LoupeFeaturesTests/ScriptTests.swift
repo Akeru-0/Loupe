@@ -178,4 +178,12 @@ final class RevealCalls: @unchecked Sendable {
     func log(_ message: String) { logs.append(message) }
     func present(_ error: any Error) {}
     func chooseApplication() async -> URL? { nil }
+    var libraryRoot: URL? { nil }
+    func addCloudFolder() async {}
+    func confirm(_ question: String, detail: String, button: String) async -> Bool { false }
+    func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? { nil }
+    func copyLink(_ text: String, notice: String) {}
+    func notifyBriefly(_ message: String) {}
+    func cloudFoldersChanged() {}
+    func showSharingSettings() {}
 }

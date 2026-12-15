@@ -136,7 +136,7 @@ struct OrganizeError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// The sidebar's context menu for one item: Pin / Unpin; Change Icon… on albums, groups and smart albums; Edit and
+/// The sidebar's context menu for one item: Pin / Unpin; Change Icon… on albums, groups and smart albums; Nextcloud Link; Edit and
 /// Delete Smart Album… on smart albums; New Album… (inside it on groups and albums) and New Smart Album… on
 /// every item but devices; Rename… on albums and groups, Delete Album… on albums.
 struct SidebarItemMenu: View {
@@ -152,6 +152,10 @@ struct SidebarItemMenu: View {
         }
         if model.canChangeIcon(item) {
             Button("Change Icon…") { model.iconPickerItemID = item.id }  // the row shows the picker
+        }
+        if let links = model.linkMenu(for: item) {
+            Divider()
+            ActionEntryView(entry: links, run: model.runAction)
         }
         if case .smartAlbum = item.scope {
             Divider()

@@ -1,25 +1,74 @@
 import AppKit
+import LoupeFeatures
 import LoupeIndex
 
 /// What the cloud upload is doing, for the settings.
 enum CloudUploadStatus: Equatable {
     /// No upload folder chosen.
     case off
-    case running(done: Int, total: Int)
-    /// The last pass finished.
+    case running(CloudUploadProgress)
+    /// The last pass finished, or paused.
     case finished(CloudUploadReport, at: Date)
     /// The folder couldn't be used (not mounted, inside the library…); nothing was recorded per photo.
     case unavailable(String)
+
+    /// `cloud` is the upload folder's cloud ("Nextcloud"), `speed` the limit in MB/s (0: none).
+    func text(cloud: String, speed: Int = 0) -> String {
+        switch self {
+        case .off: return ""
+        case .running(let progress):
+            guard progress.total > 0 else { return "Checking what to upload…" }
+            let text = "Backing up… \(progress.done.formatted()) of \(progress.total.formatted()) files"
+            if progress.isWaiting { return text + " · waiting for \(cloud) to confirm" }
+            return speed > 0 ? text + " · limited to \(speed) MB/s" : text
+        case .finished(let report, let at):
+            var text: String
+            switch report.paused {
+            case .lowDiskSpace:
+                text = "Paused: low disk space. Loupe keeps 10 GB free. Free up some space; Loupe "
+                    + "tries again in 15 minutes, or choose Upload Now."
+            case .noConfirmation:
+                text = "Paused: \(cloud) isn't confirming uploads. Check that its app is running and online, and that "
+                    + "the cloud isn't full. Loupe tries again in 15 minutes, or choose Upload Now."
+            case nil: text = report.failed == 0 ? "Up to date" : ""
+            }
+            if report.failed > 0 {
+                text += (text.isEmpty ? "" : "\n") + "\(report.failed.formatted()) files couldn't be uploaded (see Unable to Upload)"
+            }
+            if report.uploaded > 0 { text += " · \(report.uploaded.formatted()) uploaded" }
+            text += " · \(at.formatted(date: .omitted, time: .shortened))"
+            if let first = report.firstFailure { text += "\n" + first }
+            return text
+        case .unavailable(let message): return message
+        }
+    }
+}
+
+extension CloudUploadReport {
+    /// For the Activity Log, to learn why a cloud refuses.
+    var evictionNote: String? {
+        evictionRefusal.map {
+            "Cloud Upload: a copy couldn't be made online-only at first: \($0). Still on this Mac: \(notEvicted.formatted())"
+        }
+    }
 }
 
 /// Uploading the library to the cloud through a synced folder (`CloudUploader`): the folder is chosen per library;
-/// a pass runs after the library has started, after changes (coalesced) and on demand. Files that fail are listed
-/// under Unable to Upload.
+/// a pass runs after the library has started, after changes (coalesced), on demand, and a while after one that paused.
+/// Files that fail are listed under Unable to Upload.
 extension AppModel {
     private static let uploadFoldersKey = "upload.folders"
+    private static let uploadSpeedKey = "upload.speed"
+    /// MB/s; 0 is no limit.
+    static let uploadSpeeds = [0, 10, 5, 2, 1]
 
     var uploadFolder: URL? {
         uploadFoldersByRoot[effectiveSettings.rootPath].map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
+    var uploadStatusText: String {
+        let name = uploadFolder.map(CloudFolders.defaultName) ?? ""
+        return uploadStatus.text(cloud: name.components(separatedBy: " ▸ ")[0], speed: uploadSpeed)
     }
 
     /// `nil` turns the upload off (what was uploaded stays in the folder).
@@ -31,6 +80,18 @@ extension AppModel {
         cancelUpload()
         uploadStatus = .off
         scheduleUpload()
+    }
+
+    /// For all libraries; a running pass follows it too.
+    func setUploadSpeed(_ speed: Int) {
+        uploadSpeed = speed
+        preferences.set(String(speed), forKey: Self.uploadSpeedKey)
+    }
+
+    func loadUploadSpeed() {
+        if let saved = preferences.string(forKey: Self.uploadSpeedKey).flatMap(Int.init), Self.uploadSpeeds.contains(saved) {
+            uploadSpeed = saved
+        }
     }
 
     func loadUploadFolders() {
@@ -46,28 +107,52 @@ extension AppModel {
             uploadPending = true
             return
         }
-        let uploader = CloudUploader(index: library.index, root: library.location.rootURL, destination: folder)
-        uploadStatus = .running(done: 0, total: 0)
+        let uploader = CloudUploader(
+            index: library.index, root: library.location.rootURL, destination: folder, provider: uploadProvider,
+            speed: uploadSpeedLimit)
+        uploadRetry?.cancel()
+        uploadRetry = nil
+        uploadStatus = .running(CloudUploadProgress(done: 0, total: 0))
+        uploadAwake.isWanted = true
+        if uploadLastProgress == nil { uploadLastProgress = Date() }
+        let previous = cancelledUpload
         uploadTask = Task { [weak self] in
+            await previous?.value  // it may still be finishing a file
             try? await Task.sleep(for: .seconds(2))  // a burst of changes makes one pass
             guard !Task.isCancelled else { return }
             // Not detached: cancelling this task (upload turned off, library replaced) stops the pass.
             let report: Result<CloudUploadReport, any Error>
             do {
-                report = .success(try await uploader.run { done, total in
-                    guard done % 25 == 0 || done == total else { return }
+                report = .success(try await uploader.run { progress in
                     Task { @MainActor in
                         guard let self, self.library === library, case .running = self.uploadStatus else { return }
-                        self.uploadStatus = .running(done: done, total: total)
+                        self.uploadStatus = .running(progress)
+                        if let date = progress.lastProgress { self.uploadLastProgress = date }
                     }
                 })
             } catch { report = .failure(error) }
             guard let self, self.library === library, !Task.isCancelled else { return }
             uploadTask = nil
+            var retries = false, staysAwake = false
             switch report {
-            case .success(let report): uploadStatus = .finished(report, at: Date())
+            case .success(let report):
+                uploadStatus = .finished(report, at: Date())
+                if let note = report.evictionNote { log(note) }
+                retries = report.paused != nil
+                staysAwake = report.paused == .noConfirmation  // low disk space doesn't fix itself
             case .failure(let error) where error is CancellationError: uploadStatus = .off
+            case .failure(let error as CloudUploadError) where error.isFolderUnavailable:
+                uploadStatus = .unavailable(
+                    error.localizedDescription + " Loupe tries again in 15 minutes, or choose Upload Now.")
+                retries = true
+                staysAwake = true
             case .failure(let error): uploadStatus = .unavailable(error.localizedDescription)
+            }
+            if retries {
+                retryUpload(stayingAwake: staysAwake)
+            } else {
+                uploadAwake.isWanted = false
+                uploadLastProgress = nil
             }
             refreshSidebar()  // Unable to Upload comes and goes with failures
             if uploadPending {
@@ -77,8 +162,34 @@ extension AppModel {
         }
     }
 
+    /// So a long backup goes on overnight. Any pass that starts earlier takes its place. If the Mac sleeps, the retry
+    /// runs when it wakes.
+    private func retryUpload(stayingAwake: Bool) {
+        let delay = uploadRetryDelay
+        let stuck = Duration.seconds(Date().timeIntervalSince(uploadLastProgress ?? Date()))
+        let awake = stayingAwake ? min(max(uploadAwakeLimit - stuck, .zero), delay) : .zero
+        uploadAwake.isWanted = awake > .zero
+        uploadRetry = Task { [weak self] in
+            try? await Task.sleep(for: awake)
+            guard !Task.isCancelled else { return }
+            if awake < delay {
+                self?.uploadAwake.isWanted = false
+                try? await Task.sleep(for: delay - awake)
+            }
+            guard !Task.isCancelled else { return }
+            self?.scheduleUpload()
+        }
+    }
+
     func cancelUpload() {
-        uploadTask?.cancel()
+        uploadAwake.isWanted = false
+        uploadLastProgress = nil
+        uploadRetry?.cancel()
+        uploadRetry = nil
+        if let uploadTask {
+            uploadTask.cancel()
+            cancelledUpload = uploadTask
+        }
         uploadTask = nil
         uploadPending = false
     }

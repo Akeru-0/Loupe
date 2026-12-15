@@ -128,6 +128,7 @@ import Observation
     override func viewDidAppear() {
         super.viewDidAppear()
         view.window?.makeFirstResponder(collectionView)
+        model.shareAnchor = { [weak self] in self?.shareAnchor() }
         // Previews drawn in this screen's colours need no conversion while scrolling.
         if let space = view.window?.screen?.colorSpace?.cgColorSpace { ThumbnailCache.displayColorSpace = space }
         #if DEBUG || LOUPE_BENCH
@@ -177,6 +178,7 @@ import Observation
     override func viewDidDisappear() {
         super.viewDidDisappear()
         model.visibleMonths = nil
+        model.shareAnchor = nil
     }
 
     /// Tells the model the months of the dated photos on screen (the toolbar's subtitle) and the photo at the top
@@ -718,7 +720,35 @@ import Observation
         }
         return PhotoContextMenu.make(
             ids: ids, photos: ids.compactMap { byID[$0] }, files: files, actions: actions, model: model,
-            run: { [weak self] in self?.run($0) }, trash: { [weak self] in self?.confirmTrash() })
+            run: { [weak self] perform in Self.$menuPhotoID.withValue(id) { self?.run(perform) } }, trash: { [weak self] in self?.confirmTrash() })
+    }
+
+    /// The photo the context menu was opened on, for the action chosen from it (its task inherits the value).
+    @TaskLocal private static var menuPhotoID: Int64?
+
+    /// Where the share window opens now: at the shared photo's picture, if one is on screen.
+    private func shareAnchor() -> ShareAnchor? {
+        guard let window = view.window, let screen = window.screen else { return nil }
+        let shown: NSView = isMosaic ? mosaicView : collectionView
+        shown.layoutSubtreeIfNeeded()
+        let tiles = isMosaic ? mosaicView.visibleTiles : visibleTiles()
+        // Not what is under the toolbar.
+        let visible = shown.visibleRect.intersection(shown.convert(window.contentLayoutRect, from: nil))
+        guard let tile = ShareAnchor.tile(
+            among: tiles, visible: visible, clicked: Self.menuPhotoID, focused: focusID, selection: model.selection)
+        else { return nil }
+        let onScreen = window.convertToScreen(shown.convert(tile.frame, to: nil))
+        return ShareAnchor(
+            view: shown, rect: tile.frame,
+            edge: ShareAnchor.edge(for: onScreen, on: screen.visibleFrame, inFlippedView: shown.isFlipped))
+    }
+
+    /// The grid's photos on screen as drawn, in order.
+    private func visibleTiles() -> [ShareAnchor.Tile] {
+        collectionView.indexPathsForVisibleItems().sorted().compactMap { path in
+            guard let cell = collectionView.item(at: path) as? PhotoCell, let id = cell.photoID else { return nil }
+            return .init(id: id, frame: collectionView.convert(cell.photoFrame, from: cell.view))
+        }
     }
 
     private func performShortcut(_ key: Character) {

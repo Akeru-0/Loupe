@@ -8,6 +8,7 @@ public struct RootView: View {
     private let toolbarWidth: State<LibraryToolbar.Width>
     private let toolbarRoom: State<ToolbarRoom>
     private let headingOffset: State<CGFloat>
+    @Environment(\.openSettings) private var openSettings
 
     public init(model: AppModel) {
         self.model = model
@@ -60,6 +61,24 @@ public struct RootView: View {
         }
         .sheet(item: Binding(get: { model.smartAlbumEditing }, set: { model.smartAlbumEditing = $0 })) {
             SmartAlbumEditor(model: model, editing: $0)
+        }
+        .sheet(item: Binding(get: { model.linkPasswordRequest }, set: { if $0 == nil { model.answerLinkPassword(nil) } })) {
+            LinkPasswordSheet(model: model, request: $0).id($0.id)
+        }
+        .onChange(of: model.settingsRequests) { openSettings() }
+        .overlay(alignment: .bottom) {
+            let progress = model.notice == nil ? model.nextcloud.progress : nil
+            if let text = model.notice ?? progress?.text {
+                HStack(spacing: 12) {
+                    Text(text).monospacedDigit()
+                    if progress?.canCancel == true { Button("Cancel") { model.nextcloud.cancelLink() } }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 56)
+                .allowsHitTesting(progress?.canCancel == true)
+            }
         }
         .frame(minWidth: 900, minHeight: 600)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: {
