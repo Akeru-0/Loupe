@@ -25,6 +25,7 @@ final class InMemoryPreferences: PreferenceStore, @unchecked Sendable {
     var addCloudFolderCalls = 0
     func addCloudFolder() async { addCloudFolderCalls += 1 }
     func confirm(_ question: String, detail: String, button: String) async -> Bool { false }
+    func choose(_ question: String, detail: String, buttons: [String]) async -> Int? { nil }
     func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? { nil }
     func copyLink(_ text: String, notice: String) {}
     func notifyBriefly(_ message: String) {}

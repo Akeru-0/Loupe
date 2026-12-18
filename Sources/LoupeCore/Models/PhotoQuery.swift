@@ -20,8 +20,8 @@ public struct PhotoQuery: Hashable, Sendable {
         /// Recursive: photos in this folder and in every folder below it (a group).
         case folderTree(String)
         case mediaType(MediaType)
-        /// Photos whose newest edit (`PhotoRecord.lastEditedAt`) falls within the last `days` days.
-        case recentlyEdited(days: Int)
+        /// Every edited photo (`PhotoRecord.lastEditedAt`).
+        case edited
         /// Photos with a byte-identical copy in another photo group (Utilities ▸ Duplicates).
         case duplicates
         /// Hidden photos, which every other scope leaves out.
@@ -38,6 +38,8 @@ public struct PhotoQuery: Hashable, Sendable {
         case faceGroup(Int64)
         /// The photos matching a smart album's rules.
         case smartAlbum(SmartAlbum)
+        /// The photos of a connected cloud folder, by its id.
+        case connectedFolder(String)
     }
     public enum KindFilter: String, Codable, Hashable, Sendable {
         case any, hasRaw, withoutRaw, videos, lightCraftEdited
@@ -67,7 +69,7 @@ public struct PhotoQuery: Hashable, Sendable {
     public var lens: String?
     public var sort: SortField = .captureDate
     public var ascending = true
-    /// In Recently Edited: the sort to return to when leaving it.
+    /// In Edited: the sort to return to when leaving it.
     public private(set) var sortBeforeEdited: SortOrder?
     public var grouping: Grouping = .none
 
@@ -85,12 +87,12 @@ public struct PhotoQuery: Hashable, Sendable {
         }
     }
 
-    /// Shows `scope` (a sidebar item was picked). Recently Edited starts newest edit first; leaving it restores the
+    /// Shows `scope` (a sidebar item was picked). Edited starts newest edit first; leaving it restores the
     /// sort from before, as the edit time means nothing elsewhere. Any other switch keeps the user's sort.
     public mutating func select(_ scope: Scope) {
-        let wasEdited = if case .recentlyEdited = self.scope { true } else { false }
+        let wasEdited = if case .edited = self.scope { true } else { false }
         self.scope = scope
-        if case .recentlyEdited = scope {
+        if case .edited = scope {
             if !wasEdited {
                 sortBeforeEdited = SortOrder(field: sort, ascending: ascending)
                 (sort, ascending) = (.edited, false)

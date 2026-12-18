@@ -6,10 +6,10 @@ import LoupeIndex
 /// items; Create, Add to, Edit With; Duplicate, Hide, Delete; then the other feature actions and Remove from Album.
 /// Photos items Loupe has nothing behind (Copy Edits, Live Photo, Shared Album…) are shown disabled.
 @MainActor enum PhotoContextMenu {
-    /// `photos`: the selection's records, in `ids` order; `files`: each one's displayed file; `actions`: the feature
+    /// `photos`: the selection's records, in `ids` order; `shown`: each one's displayed file; `actions`: the feature
     /// actions' entries, per feature.
     static func make(
-        ids: [Int64], photos: [PhotoRecord], files: [URL], actions: [[ActionMenuEntry]], model: AppModel,
+        ids: [Int64], photos: [PhotoRecord], shown: [VersionRecord], actions: [[ActionMenuEntry]], model: AppModel,
         run: @escaping (@escaping ActionPerform) -> Void, trash: @escaping () -> Void,
         setHidden: ((Bool) -> Void)? = nil
     ) -> NSMenu {
@@ -53,12 +53,34 @@ import LoupeIndex
             menu.addItem(.separator())
         }
 
-        menu.addItem(ClosureMenuItem("Show in Library") { if let id = ids.first { model.reveal(id, in: "library") } })
+        let refusal = AppModel.connectedRefusal(photos)
+        /// Not for photos in connected folders; the tooltip says why.
+        func changing(_ item: NSMenuItem) -> NSMenuItem {
+            if let refusal { (item.isEnabled, item.toolTip) = (false, refusal) }
+            return item
+        }
+        // A connected folder may not be in Library.
+        let hidden = photos.first?.connectedFolder.flatMap { id in model.connectedFolders.first { $0.id == id && !$0.folder.showsInLibrary } }
+        menu.addItem(ClosureMenuItem(hidden.map { "Show in \($0.folder.name)" } ?? "Show in Library") {
+            if let id = ids.first { model.reveal(id, in: hidden.map { "connected:" + $0.id } ?? "library") }
+        })
         menu.addItem(showInAlbum(photos, model: model))
-        let finder = ClosureMenuItem("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(files) }
-        finder.isEnabled = !files.isEmpty
+        let finder = ClosureMenuItem("Show in Finder") { Task { await model.showInFinder(shown) } }
+        finder.isEnabled = !shown.isEmpty
         menu.addItem(finder)
+        if model.uploadFolder != nil || photos.contains(where: { $0.connectedFolder != nil || $0.cloudID != nil }) {
+            let cloud = ClosureMenuItem("Show in \(model.uploadFolder == nil ? "Cloud" : model.cloudName)") {
+                Task { await model.showInCloud(shown) }
+            }
+            cloud.isEnabled = !shown.isEmpty
+            menu.addItem(cloud)
+        }
         menu.addItem(.separator())
+        let cloudItems = model.cloudMenuItems(for: photos)
+        if !cloudItems.isEmpty {
+            for item in cloudItems { menu.addItem(item) }
+            menu.addItem(.separator())
+        }
 
         let rotateLeft = ClosureMenuItem("Rotate Left") { model.rotateTargets(clockwise: false) }
         let rotateRight = ClosureMenuItem("Rotate Right") { model.rotateTargets(clockwise: true) }
@@ -77,18 +99,18 @@ import LoupeIndex
         menu.addItem(.separator())
 
         menu.addItem(submenu("Create", [
-            ClosureMenuItem("New Album with Selection…") {
+            changing(ClosureMenuItem("New Album with Selection…") {
                 Task {
                     guard let path = await model.newAlbum(in: "", select: false) else { return }
                     model.move(ids, toFolder: path)
                 }
-            },
+            }),
             ClosureMenuItem("Slideshow") { model.startSlideshow() },
         ]))
         let albumItems = AlbumMenu.items(for: ids, model: model)  // "Add to Album ▸", "Remove from Album"
         if let add = albumItems.first {
             add.title = "Add to"
-            menu.addItem(add)
+            menu.addItem(changing(add))
         }
         let shared = disabled("Add to Shared Album")
         shared.submenu = NSMenu()
@@ -98,15 +120,15 @@ import LoupeIndex
         if let editWith { menu.addItem(item(editWith)) }
         menu.addItem(.separator())
 
-        menu.addItem(ClosureMenuItem("Duplicate \(count)") { model.duplicate(ids) })
+        menu.addItem(changing(ClosureMenuItem("Duplicate \(count)") { model.duplicate(ids) }))
         let allHidden = !photos.isEmpty && photos.allSatisfy(\.isHidden)
         menu.addItem(ClosureMenuItem("\(allHidden ? "Unhide" : "Hide") \(count)") { setHidden(!allHidden) })
-        menu.addItem(ClosureMenuItem("Delete \(count)", handler: trash))
+        menu.addItem(changing(ClosureMenuItem("Delete \(count)", handler: trash)))
 
         if !extras.isEmpty || albumItems.count > 1 {
             menu.addItem(.separator())
             for entry in extras { menu.addItem(item(entry)) }
-            for other in albumItems.dropFirst() { menu.addItem(other) }  // Move to Unsorted
+            for other in albumItems.dropFirst() { menu.addItem(changing(other)) }  // Move to Unsorted
         }
         return menu
     }
@@ -136,7 +158,7 @@ import LoupeIndex
         let entries = photos.compactMap { photo -> NSMenuItem? in
             let folder = photo.folderPath.precomposedStringWithCanonicalMapping
             let inPhotos = folder == LibrarySettings.photosFolderName || folder.hasPrefix(LibrarySettings.photosFolderName + "/")
-            guard let id = photo.id, !inPhotos, !folder.isEmpty, seen.insert(photo.folderPath).inserted else { return nil }
+            guard let id = photo.id, photo.connectedFolder == nil, !inPhotos, !folder.isEmpty, seen.insert(photo.folderPath).inserted else { return nil }
             let itemID = "folder:" + folder
             let title = String(folder.split(separator: "/").last ?? "").replacingOccurrences(of: ":", with: "/")
             return ClosureMenuItem(title) { model.reveal(id, in: itemID) }

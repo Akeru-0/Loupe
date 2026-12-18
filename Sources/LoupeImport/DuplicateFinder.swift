@@ -51,16 +51,22 @@ public struct DuplicateFinder: Sendable {
         let photos = photosLibrary.map(Self.photosOriginalsBySize)
         for (size, urls) in photos?.bySize ?? [:] { candidates[size, default: []] += urls }
 
+        let cloudOnly = try index.cloudOnlyHashes()
         let files = groups.flatMap { $0.versions.map(\.file.url) }
         var present = Set<URL>()
         var candidateHashes: [URL: String?] = [:]  // per call; nil = unreadable
         for (i, file) in files.enumerated() {
             try Task.checkCancellation()
             progress(i, files.count)
-            guard let stamp = FileHash.stamp(file), let matches = candidates[stamp.size], !matches.isEmpty
-            else { continue }
+            guard let stamp = FileHash.stamp(file) else { continue }
+            let matches = candidates[stamp.size] ?? [], originals = cloudOnly[stamp.size] ?? []
+            guard !matches.isEmpty || !originals.isEmpty else { continue }
             let mine: String
             do { mine = try hasher(file) } catch { continue }  // unreadable card file: not present
+            if originals.contains(mine) {
+                present.insert(file)
+                continue
+            }
             for candidate in matches {
                 let theirs: String?
                 if let known = candidateHashes[candidate] {
@@ -84,7 +90,10 @@ public struct DuplicateFinder: Sendable {
     /// Size → files, from the index's version rows.
     private func librarySizes() throws -> [Int64: [URL]] {
         let rows = try index.dbPool.read { db in
-            try Row.fetchAll(db, sql: "SELECT path, size FROM version")
+            try Row.fetchAll(db, sql: """
+                SELECT v.path, v.size FROM version v JOIN photo p ON p.id = v.photoId
+                WHERE v.isCloudOnly = 0 AND p.connectedFolder IS NULL
+                """)
         }
         var out: [Int64: [URL]] = [:]
         for row in rows {

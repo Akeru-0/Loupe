@@ -40,22 +40,38 @@ public final class Scanner: Sendable {
     private let index: LibraryIndex
     private let location: any StorageLocation
     private let settings: LibrarySettings
+    /// Photos with files that are only in the cloud stay in the library.
+    private let cloud: CloudRecords
 
-    public init(index: LibraryIndex, location: any StorageLocation, settings: LibrarySettings) {
+    public convenience init(index: LibraryIndex, location: any StorageLocation, settings: LibrarySettings) {
+        self.init(index: index, location: location, settings: settings, cloud: CloudRecords(index: index, root: location.rootURL))
+    }
+
+    init(index: LibraryIndex, location: any StorageLocation, settings: LibrarySettings, cloud: CloudRecords) {
         self.index = index
         self.location = location
         self.settings = settings
+        self.cloud = cloud
     }
 
     // MARK: - Public
 
     public func fullScan() async throws -> ScanReport {
         let root = try Self.canonicalRoot(location.rootURL)
-        let (listings, unreadable) = Self.walk(root: root, excluded: excludedNames)
+        var (listings, unreadable) = Self.walk(root: root, excluded: excludedNames)
+        func isUnreadable(_ folder: String) -> Bool {
+            unreadable.contains { $0 == folder || $0.isEmpty || folder.hasPrefix($0 + "/") }
+        }
+        // Folders whose photos are all only in the cloud have no files, and may be gone.
+        let recorded = cloud.byFolder()
+        for folder in recorded.keys where listings[folder] == nil && !isUnreadable(folder) {
+            listings[folder] = emptyListing(of: folder, under: root)
+        }
         var report = ScanReport()
         for rel in listings.keys.sorted() {
             try Task.checkCancellation()
-            try await process(folder: rel, listing: listings[rel]!, root: root, report: &report)
+            try await process(
+                folder: rel, listing: listings[rel]!, recorded: recorded[rel] ?? [], root: root, report: &report)
         }
         let stale = try await index.dbPool.read { db in
             try String.fetchAll(db, sql: "SELECT DISTINCT folderPath FROM photo WHERE locationId = ?",
@@ -76,7 +92,13 @@ public final class Scanner: Sendable {
         var report = ScanReport()
 
         guard let (components, folderURL) = try Self.resolveOnDisk(given, under: root) else {
-            report.removed += try deletePhotos(inFolder: Self.folderKey(given), recursive: true)
+            let gone = Self.folderKey(given)
+            let recorded = cloud.byFolder().filter { $0.key == gone || $0.key.hasPrefix(gone + "/") || gone.isEmpty }
+            for (folder, entries) in recorded {
+                guard let listing = emptyListing(of: folder, under: root) else { continue }
+                try await process(folder: folder, listing: listing, recorded: entries, root: root, report: &report)
+            }
+            report.removed += try deletePhotos(inFolder: gone, recursive: true, keeping: Set(recorded.keys))
             return report
         }
         let key = Self.folderKey(components)
@@ -85,7 +107,8 @@ public final class Scanner: Sendable {
             return report
         }
         let listing = try Self.list(folder: folderURL)
-        try await process(folder: key, listing: listing, root: root, report: &report)
+        try await process(
+            folder: key, listing: listing, recorded: cloud.byFolder()[key] ?? [], root: root, report: &report)
         return report
     }
 
@@ -189,6 +212,13 @@ public final class Scanner: Sendable {
         }
     }
 
+    /// For a folder without files; nil if the scanner never enters it.
+    private func emptyListing(of folder: String, under root: URL) -> Listing? {
+        let components = folder.split(separator: "/").map(String.init)
+        guard !isIgnored(components, under: root) else { return nil }
+        return Listing(folderURL: components.reduce(root) { $0.appendingPathComponent($1) })
+    }
+
     private static func list(folder: URL) throws -> Listing {
         var listing = Listing()
         listing.folderURL = folder
@@ -235,7 +265,7 @@ public final class Scanner: Sendable {
         relative(folder, root: root).precomposedStringWithCanonicalMapping
     }
 
-    private static func relative(_ url: URL, root: URL) -> String {
+    static func relative(_ url: URL, root: URL) -> String {
         let r = root.pathComponents, c = url.pathComponents
         guard c.count >= r.count, Array(c.prefix(r.count)) == r else { return url.path }
         return c.dropFirst(r.count).joined(separator: "/")
@@ -243,8 +273,16 @@ public final class Scanner: Sendable {
 
     // MARK: - Per folder
 
-    private func deletePhotos(inFolder folder: String, recursive: Bool) throws -> Int {
-        try index.dbPool.write { db in
+    /// Photos in the `keeping` folders were looked at on their own.
+    private func deletePhotos(inFolder folder: String, recursive: Bool, keeping kept: Set<String> = []) throws -> Int {
+        if !kept.isEmpty {
+            let folders = try index.dbPool.read {
+                try String.fetchAll($0, sql: "SELECT DISTINCT folderPath FROM photo WHERE locationId = ?", arguments: [location.id])
+            }
+            return try folders.filter { !kept.contains($0) && ($0 == folder || $0.hasPrefix(folder + "/")) }
+                .reduce(0) { try $0 + deletePhotos(inFolder: $1, recursive: false) }
+        }
+        return try index.dbPool.write { db in
             try db.execute(sql: "DELETE FROM photo WHERE locationId = ? AND folderPath = ?",
                            arguments: [location.id, folder])
             var n = db.changesCount
@@ -260,10 +298,42 @@ public final class Scanner: Sendable {
         }
     }
 
-    private func process(folder: String, listing: Listing, root: URL, report: inout ScanReport) async throws {
+    /// A recorded file that isn't on disk.
+    private typealias Absent = (entry: CloudOriginal, file: CloudOriginal.File)
+
+    /// The record of a group's first file that isn't on disk.
+    private static func entry(of group: PhotoGroup, _ absent: [URL: Absent]) -> CloudOriginal? {
+        group.versions.lazy.compactMap { absent[$0.file.url]?.entry }.first
+    }
+
+    /// `recorded`: the folder's photos that have files in the cloud. Those that aren't on disk take part as if they were,
+    /// but are never opened.
+    private func process(
+        folder: String, listing: Listing, recorded: [CloudOriginal], root: URL, report: inout ScanReport
+    ) async throws {
         let folderURL = listing.folderURL ?? root
-        let groups = PhotoGrouper(editMarkers: settings.editMarkers)
-            .group(listing.files, sidecars: listing.sidecars.map(\.url), in: folderURL)
+        var files = listing.files
+        var absent: [URL: Absent] = [:]
+        var names = Set(files.map { PhotoGrouper.stemKey($0.url.lastPathComponent) })
+        for entry in recorded.sorted(by: { $0.id < $1.id }) {
+            for file in entry.files {
+                let name = (file.path as NSString).lastPathComponent
+                guard names.insert(PhotoGrouper.stemKey(name)).inserted else { continue }
+                let url = folderURL.appendingPathComponent(name)
+                absent[url] = (entry, file)
+                files.append(MediaFile(
+                    url: url, size: file.size, modified: Date(timeIntervalSince1970: file.modified),
+                    created: Date(timeIntervalSince1970: file.created)))
+            }
+        }
+        var groups = PhotoGrouper(editMarkers: settings.editMarkers)
+            .group(files, sidecars: listing.sidecars.map(\.url), in: folderURL)
+        for i in groups.indices {
+            let mine = groups[i].versions.filter { absent[$0.file.url] != nil }.map(\.file.url)
+            guard let entry = Self.entry(of: groups[i], absent) else { continue }
+            groups[i].absent = AbsentFiles(
+                urls: Set(mine), metadata: entry.metadata.value, baseOrientation: entry.baseOrientation)
+        }
         let sidecarDates = Dictionary(listing.sidecars.map { ($0.url.path, $0.modified) }, uniquingKeysWith: { a, _ in a })
         let locationId = location.id
 
@@ -292,10 +362,13 @@ public final class Scanner: Sendable {
             let sidecarModified = group.sidecar.flatMap { sidecarDates[$0.path] }
             let old = existing[group.stemKey]
             let legacy = Self.fingerprint(group.legacySidecars, dates: sidecarDates)
-            if let old, Self.isUnchanged(old.photo, old.versions, group, sidecarModified, legacy, root: root) { continue }
+            if let old, Self.isUnchanged(old.photo, old.versions, group, sidecarModified, legacy, root: root),
+                old.photo.cloudID == Self.entry(of: group, absent)?.id,
+                old.versions.filter(\.isCloudOnly).count == group.absent?.urls.count ?? 0
+            { continue }
             do {
                 let id = try await save(group, sidecarModified: sidecarModified, existingId: old?.photo.id, legacy: legacy,
-                                        folder: folder, root: root, report: &report)
+                                        absent: absent, folder: folder, root: root, report: &report)
                 report.scannedPhotoIDs.append(id)
                 if let old, !Self.sameStamp(old.photo.sidecarModified, sidecarModified) {
                     report.sidecarChangedPhotoIDs.append(id)
@@ -344,24 +417,35 @@ public final class Scanner: Sendable {
     }
 
     private func save(
-        _ original: PhotoGroup, sidecarModified: Date?, existingId: Int64?, legacy: String?, folder: String, root: URL,
-        report: inout ScanReport
+        _ original: PhotoGroup, sidecarModified: Date?, existingId: Int64?, legacy: String?, absent: [URL: Absent],
+        folder: String, root: URL, report: inout ScanReport
     ) async throws -> Int64 {
-        let group = Self.reclassifyLightCraftExports(original)
+        let group = Self.reclassifyLightCraftExports(original) {
+            absent[$0].map { $0.file.kind == .edit } ?? (Self.creatorTool(of: $0)?.hasPrefix("LightCraft") == true)
+        }
+        let entry = Self.entry(of: group, absent)
         let display = group.displayVersion
 
         var metadata = PhotoMetadata()
+        var metadataUnknown = false
         do {
             metadata = try SidecarIO.read(group)
         } catch {
             // Malformed or unreadable sidecar: index without it, report it, never write it.
+            metadataUnknown = true
             report.failed.append(Self.relative(group.sidecar ?? group.sidecarURLForWriting, root: root))
         }
 
         // A sidecar value that only repeats the file's own orientation is no override.
         let rotation = SidecarIO.rotation(of: group, override: metadata.orientation)
         var infos: [MediaInfo] = []
-        for v in group.versions { infos.append(await MediaInfoReader.read(v.file.url, kind: v.kind, rotation: rotation?.exif)) }
+        for v in group.versions {
+            if let (entry, file) = absent[v.file.url] {
+                infos.append(Self.info(of: file, in: entry, rotation: rotation?.exif))
+            } else {
+                infos.append(await MediaInfoReader.read(v.file.url, kind: v.kind, rotation: rotation?.exif))
+            }
+        }
         let displayIndex = group.versions.firstIndex(of: display) ?? 0
         let displayInfo = infos[displayIndex]
         let captureDate = displayInfo.captureDate ?? infos.compactMap(\.captureDate).first ?? display.file.created
@@ -377,12 +461,20 @@ public final class Scanner: Sendable {
             hasVideo: group.versions.contains { $0.kind == .video || $0.kind == .live },
             sidecarModified: sidecarModified, legacySidecarFingerprint: legacy, orientationOverride: rotation == nil ? nil : metadata.orientation,
             rotation: rotation?.exif,
-            lastEditedAt: Self.lastEditedAt(group, sidecarModified: sidecarModified, hasLightCraftEdits: metadata.hasLightCraftEdits))
+            lastEditedAt: Self.lastEditedAt(group, sidecarModified: sidecarModified, hasLightCraftEdits: metadata.hasLightCraftEdits),
+            keepLocal: metadata.keepsLocal, metadataUnknown: metadataUnknown, cloudID: entry?.id, cloudPreview: entry?.preview)
 
         return try await index.dbPool.write { [photo, group, infos, metadata, display] db in
             var photo = photo
             if photo.id != nil { try photo.update(db) } else { try photo.insert(db) }
             let pid = photo.id!
+            // A file that comes back has none of what the stores (Finder tags) had written to it. Compared with the last
+            // state, that would look like the user had removed it all; without one, it is written again.
+            let missing = try Set(String.fetchAll(
+                db, sql: "SELECT path FROM version WHERE photoId = ? AND isCloudOnly = 1", arguments: [pid]))
+            if group.versions.contains(where: { absent[$0.file.url] == nil && missing.contains(Self.relative($0.file.url, root: root)) }) {
+                try db.execute(sql: "DELETE FROM mirror_state WHERE photoId = ?", arguments: [pid])
+            }
             try db.execute(sql: "DELETE FROM version WHERE photoId = ?", arguments: [pid])
             for (i, v) in group.versions.enumerated() {
                 let path = Self.relative(v.file.url, root: root)
@@ -391,7 +483,7 @@ public final class Scanner: Sendable {
                 var row = VersionRecord(
                     photoId: pid, path: path, kind: v.kind, size: v.file.size, modified: v.file.modified,
                     pixelWidth: infos[i].pixelWidth, pixelHeight: infos[i].pixelHeight, duration: infos[i].duration,
-                    isDisplay: v == display)
+                    isDisplay: v == display, isCloudOnly: absent[v.file.url] != nil)
                 try row.insert(db)
             }
             try db.execute(sql: "DELETE FROM photo_tag WHERE photoId = ?", arguments: [pid])
@@ -406,6 +498,16 @@ public final class Scanner: Sendable {
         }
     }
 
+    /// What `MediaInfoReader` said about the file when it was here, turned as the photo is now.
+    static func info(of file: CloudOriginal.File, in entry: CloudOriginal, rotation: Int?) -> MediaInfo {
+        let isMotion = file.kind == .video || file.kind == .live
+        let swaps = !isMotion && Orientation.turn(rotation)?.swapsDimensions == true
+        return MediaInfo(
+            captureDate: entry.captureDate.map(Date.init(timeIntervalSince1970:)),
+            pixelWidth: swaps ? file.pixelHeight : file.pixelWidth, pixelHeight: swaps ? file.pixelWidth : file.pixelHeight,
+            cameraModel: entry.cameraModel, lensModel: entry.lensModel, duration: file.duration)
+    }
+
     /// The newest of: the newest edit version's mtime, and the sidecar's mtime if the photo has LightCraft edits
     /// (LightCraft edits live in the sidecar). Nil for a photo never edited.
     static func lastEditedAt(_ group: PhotoGroup, sidecarModified: Date?, hasLightCraftEdits: Bool) -> Date? {
@@ -417,12 +519,12 @@ public final class Scanner: Sendable {
 
     /// LightCraft exports `{name}.jpg` next to `{name}.CR2`, so the export groups as the camera JPEG.
     /// Its embedded `xmp:CreatorTool` starts with "LightCraft"; such a version is an edit.
-    private static func reclassifyLightCraftExports(_ group: PhotoGroup) -> PhotoGroup {
+    private static func reclassifyLightCraftExports(_ group: PhotoGroup, isExport: (URL) -> Bool) -> PhotoGroup {
         guard group.versions.contains(where: { $0.kind == .raw }) else { return group }
         var g = group
         var changed = false
         for i in g.versions.indices where [.jpeg, .heic, .image].contains(g.versions[i].kind) {
-            if creatorTool(of: g.versions[i].file.url)?.hasPrefix("LightCraft") == true {
+            if isExport(g.versions[i].file.url) {
                 g.versions[i].kind = .edit
                 changed = true
             }

@@ -25,6 +25,7 @@ final class FakeNextcloud: HTTPTransport, @unchecked Sendable {
     private var _shares: Set<String> = []
     private var _ids: [String: String] = [:]
     private var _sharedElsewhere: Set<String> = []
+    private var _modified: [String: Date] = [:]
     private var _nextID = 100
     private var _hangs: (@Sendable (Call) -> Bool)?
     private var _answer: (@Sendable (Call) throws -> Reply?)?
@@ -36,6 +37,9 @@ final class FakeNextcloud: HTTPTransport, @unchecked Sendable {
     var shares: Set<String> { get { lock.withLock { _shares } } set { lock.withLock { _shares = newValue } } }
     /// File ids by encoded path; "42" for what wasn't uploaded here.
     var ids: [String: String] { get { lock.withLock { _ids } } set { lock.withLock { _ids = newValue } } }
+    /// By encoded path; the same old day for all others.
+    var modified: [String: Date] { get { lock.withLock { _modified } } set { lock.withLock { _modified = newValue } } }
+    static let day = Date(timeIntervalSince1970: 1_700_000_000)
     /// Encoded paths with a share Loupe doesn't know of.
     var sharedElsewhere: Set<String> {
         get { lock.withLock { _sharedElsewhere } } set { lock.withLock { _sharedElsewhere = newValue } }
@@ -63,6 +67,7 @@ final class FakeNextcloud: HTTPTransport, @unchecked Sendable {
         lock.withLock { _calls.append(call) }
         if hangs?(call) == true { try await Task.sleep(for: .seconds(600)) }
         let reply = try answer?(call) ?? lock.withLock { respond(call, data) }
+        if Task.isCancelled { throw URLError(.cancelled) }  // the server did it, but nobody hears the answer
         return (Data(reply.body.utf8),
                 HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: nil, headerFields: reply.headers)!)
     }
@@ -109,11 +114,22 @@ final class FakeNextcloud: HTTPTransport, @unchecked Sendable {
             _nextID += 1
             _ids[path] = "\(_nextID)"
             return (201, [:], "")
+        case "COPY":
+            guard let source = _files[path] else { return (404, [:], "") }
+            guard let to = call.headers["Destination"], to.hasPrefix(Self.root + "/") else { return (502, [:], "") }
+            let target = String(to.dropFirst(Self.root.count + 1))
+            guard _folders.contains((target as NSString).deletingLastPathComponent) else { return (409, [:], "") }
+            if _files[target] != nil, call.headers["Overwrite"] == "F" { return (412, [:], "") }
+            _files[target] = source
+            _nextID += 1
+            _ids[target] = "\(_nextID)"
+            return (201, [:], "")
         case "PROPFIND":
             func entry(_ path: String) -> String {
                 Self.entry(
                     href: "/remote.php/dav/files/user%201/" + path + (_folders.contains(path) ? "/" : ""),
-                    id: _ids[path] ?? "42", size: _files[path]?.count ?? 0, isFolder: _folders.contains(path))
+                    id: _ids[path] ?? "42", size: _files[path]?.count ?? 0, isFolder: _folders.contains(path),
+                    modified: _modified[path] ?? Self.day)
             }
             guard _files[path] != nil || _folders.contains(path) else { return (404, [:], "") }
             var entries = [path]
@@ -135,9 +151,14 @@ final class FakeNextcloud: HTTPTransport, @unchecked Sendable {
     static func properties(id: String, size: Int) -> String {
         multistatus([entry(href: "/x", id: id, size: size, isFolder: false)])
     }
-    static func entry(href: String, id: String, size: Int, isFolder: Bool) -> String {
-        """
+    static func entry(href: String, id: String, size: Int, isFolder: Bool, modified: Date = day) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = .gmt
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return """
         <d:response><d:href>\(href)</d:href><d:propstat><d:prop><oc:fileid>\(id)</oc:fileid><oc:size>\(size)</oc:size>
+        <d:getlastmodified>\(format.string(from: modified))</d:getlastmodified>
         <d:resourcetype>\(isFolder ? "<d:collection/>" : "")</d:resourcetype></d:prop>
         <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
         """
@@ -176,6 +197,8 @@ final class FakeTime: @unchecked Sendable {
     var copied: [String] = []
     var confirms: [String] = []
     var confirmAnswer = true
+    /// Used up first, one per question.
+    var answers: [Bool] = []
     var passwords: [LinkPassword?] = []
     var asked: [(needsEndDate: Bool, maxDays: Int?, problem: String?)] = []
     func share(_ urls: [URL]) {}
@@ -186,7 +209,14 @@ final class FakeTime: @unchecked Sendable {
     func addCloudFolder() async {}
     func confirm(_ question: String, detail: String, button: String) async -> Bool {
         confirms.append(question + " " + detail)
-        return confirmAnswer
+        return answers.isEmpty ? confirmAnswer : answers.removeFirst()
+    }
+    /// Answers to questions with more than one button, and those buttons.
+    var choices: [Int?] = [], buttons: [[String]] = []
+    func choose(_ question: String, detail: String, buttons: [String]) async -> Int? {
+        confirms.append(question + " " + detail)
+        self.buttons.append(buttons)
+        return choices.isEmpty ? nil : choices.removeFirst()
     }
     func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? {
         asked.append((maxDays != nil, maxDays, problem))

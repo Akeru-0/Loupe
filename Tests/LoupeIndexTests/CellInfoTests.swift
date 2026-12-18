@@ -42,11 +42,11 @@ private func insert(
                                 display: 2)
         let plain = try insert(i, "plain", [("plain.jpg", .jpeg, nil)])
         let info = try i.cellInfo(ids: [pair, live, short, long, edited, plain], root: root)
-        #expect(info[pair]?.badges == ["RAW", "JPG"])
+        #expect(info[pair]?.badges == ["RAW", "JPG"] && info[pair]?.isEdited == false)
         #expect(info[live]?.badges == ["LIVE"])
         #expect(info[short]?.badges == ["0:12"])
         #expect(info[long]?.badges == ["1:02:03"])
-        #expect(info[edited]?.badges == ["RAW", "JPG", "EDIT"])
+        #expect(info[edited]?.badges == ["RAW", "JPG"] && info[edited]?.isEdited == true)
         #expect(info[plain]?.badges == [])
     }
 
@@ -79,7 +79,7 @@ private func insert(
         #expect(cell.displayFile.size == 101)
         #expect(cell.displayFile.modified == Date(timeIntervalSince1970: 2000))
         #expect(cell.displayKind == .jpeg)
-        #expect(cell.rating == 4 && cell.isFavorite && cell.hasLightCraftEdits)
+        #expect(cell.rating == 4 && cell.isFavorite && cell.isEdited)
         #expect(try i.cellInfo(ids: [], root: root).isEmpty)
     }
 

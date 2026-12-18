@@ -114,7 +114,8 @@ struct CloudUploadTime: Sendable {
 ///
 /// Where the folder's app confirms uploads, only a batch is copied ahead of them, and Loupe's confirmed copies are made
 /// online-only, so a library larger than the free space fits. A file Loupe didn't put there is never replaced: the photo
-/// goes next to it as "IMG_1 (2).jpg". Nothing is ever deleted from the folder: removing a photo here leaves its upload
+/// goes next to it as "IMG_1 (2).jpg". A photo kept from a connected cloud folder (the phone's) isn't
+/// copied while that folder has it: it is in the cloud already. Its sidecar is. Nothing is ever deleted from the folder: removing a photo here leaves its upload
 /// in place.
 ///
 /// The folder's app does the uploading, so a speed limit spaces out the copies.
@@ -126,20 +127,24 @@ public final class CloudUploader: Sendable {
     private let limits: CloudUploadLimits
     private let speed: CloudUploadSpeed
     private let time: CloudUploadTime
+    /// Connected cloud folders, by id: a library file with the content of one of their files isn't copied again.
+    private let covering: Set<String>
 
     public convenience init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider = SystemCloudProvider(),
-        limits: CloudUploadLimits = CloudUploadLimits(), speed: CloudUploadSpeed = CloudUploadSpeed(bytesPerSecond: nil)
+        limits: CloudUploadLimits = CloudUploadLimits(), speed: CloudUploadSpeed = CloudUploadSpeed(bytesPerSecond: nil),
+        covering: Set<String> = []
     ) {
         self.init(
             index: index, root: root, destination: destination, provider: provider, limits: limits, speed: speed,
-            time: .system())
+            time: .system(), covering: covering)
     }
 
     init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider, limits: CloudUploadLimits,
-        speed: CloudUploadSpeed, time: CloudUploadTime
+        speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = []
     ) {
+        self.covering = covering
         self.speed = speed
         self.time = time
         self.index = index
@@ -157,7 +162,7 @@ public final class CloudUploader: Sendable {
         let folder = try checkDestination()
         return try await CloudUploadPass(
             index: index, root: root, destination: destination, folder: folder, provider: provider, limits: limits,
-            speed: speed, time: time, progress: progress
+            speed: speed, time: time, covering: covering, progress: progress
         ).run()
     }
 
@@ -173,6 +178,9 @@ public final class CloudUploader: Sendable {
         }
         return dest
     }
+
+    /// What `upload_state` calls an upload folder: its real path, or its path while it isn't there.
+    public static func recordedPath(of folder: URL) -> String { realPath(folder) ?? folder.path }
 
     private static func realPath(_ url: URL) -> String? {
         guard let p = realpath(url.path, nil) else { return nil }

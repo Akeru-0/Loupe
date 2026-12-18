@@ -22,7 +22,9 @@ in the cloud, the Mac keeps a preview, and opening it downloads the original bac
 - A photo that stops being a favorite, or isn't edited any more, follows the normal rule from then on.
 - Since the backup was rebuilt (2026-12-15-backup-batches-design.md), `upload_state` already has the cloud path,
   `confirmedAt` and the folder. Build on that.
-- Open: once originals leave the Mac, the Nextcloud disk holds the only copy. It needs a backup of its own first.
+- The Nextcloud disk isn't backed up yet (2026-12-16); the owner will set that up. Don't turn removal on for the real
+  library before they confirm it: the disk would hold the only copy.
+- Removed originals wait in a holding folder on the Mac for 7 days before they are really deleted.
 
 ## Goals
 
@@ -220,7 +222,7 @@ Drive", `Nextcloud` → "Nextcloud", `com~apple~CloudDocs` → "iCloud Drive", e
 
 ### Badges
 
-Bottom-left corner of the grid tile, small, like the existing tile overlays: none / `icloud.fill` / `icloud`. Same
+Top-right corner of the grid tile (the favorite heart moves to its left), small, like the existing tile overlays: none / `icloud.fill` / `icloud`. Same
 symbol in the viewer's action bar area, with a tooltip ("In Nextcloud, original on this Mac" / "Only in Nextcloud —
 showing a preview"). Shown only when an upload folder is set.
 

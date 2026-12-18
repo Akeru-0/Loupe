@@ -38,7 +38,10 @@ public actor FaceScanner {
 
     /// Scans what needs scanning, then regroups. `progress`: photos done, photos to do.
     public func run(progress: @Sendable (Int, Int) -> Void = { _, _ in }) async throws -> Report {
-        let pending = try Self.pendingPhotos(in: index)
+        // Without a preview, a photo that is only in the cloud waits for one.
+        let pending = try Self.pendingPhotos(in: index).filter { photo in
+            photo.preview.map { CloudPreview.isReadable(LibraryIndex.cloudPreviewURL($0, root: root)) } ?? true
+        }
         var report = Report()
         for (i, photo) in pending.enumerated() {
             try Task.checkCancellation()
@@ -172,6 +175,8 @@ public actor FaceScanner {
         var path: String
         var modified: Double
         var rotation: Int?
+        /// The preview's file name, if the shown file is only in the cloud.
+        var preview: String?
     }
 
     /// Photos whose shown file wasn't scanned, or changed or turned since.
@@ -181,10 +186,11 @@ public actor FaceScanner {
             try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT p.id, p.folderPath, p.stem, v.path, v.modified, p.rotation FROM photo p
+                    SELECT p.id, p.folderPath, p.stem, v.path, v.modified, p.rotation,
+                    CASE WHEN v.isCloudOnly THEN IFNULL(p.cloudPreview, '') END AS preview FROM photo p
                     JOIN version v ON v.photoId = p.id AND v.isDisplay = 1
                     LEFT JOIN face_scan s ON s.photoId = p.id
-                    WHERE v.kind NOT IN ('video') AND NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\')
+                    WHERE v.kind NOT IN ('video') AND p.isInLibrary = 0 AND NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\')
                     AND (s.photoId IS NULL OR s.versionPath != v.path OR s.modified != v.modified
                          OR IFNULL(s.rotation, 0) != IFNULL(p.rotation, 0))
                     ORDER BY p.captureDate DESC
@@ -192,14 +198,15 @@ public actor FaceScanner {
                 arguments: [deleted, LibraryIndex.escapeLike(deleted) + "/%"]
             ).map {
                 Pending(id: $0["id"], folderPath: $0["folderPath"], stem: $0["stem"], path: $0["path"],
-                        modified: $0["modified"], rotation: $0["rotation"])
+                        modified: $0["modified"], rotation: $0["rotation"], preview: $0["preview"])
             }
         }
     }
 
     /// What one photo shows; nothing if it can't be read (it is recorded as scanned all the same).
     private func scan(_ photo: Pending) -> [Detection] {
-        let url = photo.path.split(separator: "/").reduce(root) { $0.appendingPathComponent(String($1)) }
+        let url = photo.preview.map { LibraryIndex.cloudPreviewURL($0, root: root) }
+            ?? photo.path.split(separator: "/").reduce(root) { $0.appendingPathComponent(String($1)) }
         guard let image = ImageLoader.image(at: url, maxPixelSize: Self.scanPixelSize, rotation: photo.rotation),
             var found = try? FaceDetector.detect(image, pets: pets)
         else { return [] }

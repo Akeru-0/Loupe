@@ -244,7 +244,13 @@ import SwiftUI
     private func load(_ id: Int64) -> Task<Loaded, Never> {
         if let task = loads[id] { return task }
         let index = library.index, root = library.location.rootURL, size = maxPixelSize
-        let task = Task { await Self.read(id, index: index, root: root, maxPixelSize: size) }
+        let app = app
+        let task = Task {
+            let loaded = await Self.read(id, index: index, root: root, maxPixelSize: size)
+            // In a connected folder, perhaps just without a preview yet.
+            guard case .failed = loaded, !Task.isCancelled, await app.connectedPreview(of: id) == true else { return loaded }
+            return await Self.read(id, index: index, root: root, maxPixelSize: size)
+        }
         loads[id] = task
         return task
     }
@@ -343,10 +349,10 @@ import SwiftUI
         guard !Task.isCancelled, let photo = try? index.photo(id: id), let versions = try? index.versions(ofPhoto: id),
             let display = versions.first(where: \.isDisplay) ?? versions.first
         else { return .failed }
-        let url = display.url(in: root)
-        if display.kind == .video || display.kind == .live { return .video(url) }
+        let picture = LibraryIndex.picture(of: display, in: photo, root: root)
+        if picture.kind == .video || picture.kind == .live { return .video(picture.file.url) }
         guard !Task.isCancelled else { return .failed }
-        return ImageLoader.image(at: url, maxPixelSize: maxPixelSize, rotation: photo.rotation).map(Loaded.image) ?? .failed
+        return ImageLoader.image(at: picture.file.url, maxPixelSize: maxPixelSize, rotation: picture.rotation).map(Loaded.image) ?? .failed
     }
 }
 

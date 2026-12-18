@@ -1,5 +1,13 @@
 import Foundation
 
+/// Copies of an upload that Loupe didn't remove again.
+struct Leftover: Equatable {
+    var folder: String
+    var reason: String?
+
+    var text: String { "Copies stay in \(folder) on your Nextcloud." + (reason.map { " " + $0 } ?? "") }
+}
+
 /// The messages are shown and logged, so they never contain a link, key or password.
 enum NextcloudError: LocalizedError {
     case invalidAddress
@@ -15,15 +23,18 @@ enum NextcloudError: LocalizedError {
     case linksOff
     case passwordRequired
     case incomplete
-    /// `folder`: where copies that were already uploaded stay.
-    case notUploaded(String, reason: String, folder: String?)
-    case notLinked(reason: String, folder: String)
-    case cancelled(folder: String?)
+    /// A copy made on the server isn't the file that was asked for.
+    case changedWhileCopied
+    /// `left`: copies that were already uploaded and stay; nil if there are none (any more).
+    case notUploaded(String, reason: String, left: Leftover?)
+    case notLinked(reason: String, left: Leftover?)
+    case cancelled(left: Leftover?)
     case busy
     case nothingToShare(String)
     case sharesFolderMissing(String)
     case notInNextcloud
     case inBackup(String)
+    case inConnectedFolder(String)
     case notDeletable(String, isPrivate: Bool = false)
     /// `isPrivate`: whoever can open the folder still sees them.
     case copiesKept(String, folder: String, reason: String, isPrivate: Bool)
@@ -53,13 +64,13 @@ enum NextcloudError: LocalizedError {
         case .linksOff: "Share links are turned off on your Nextcloud."
         case .passwordRequired: "Your Nextcloud requires a password for links. Use Link with Password."
         case .incomplete: "The upload is incomplete."
-        case .notUploaded(let name, let reason, let folder):
+        case .changedWhileCopied: "The photo changed in Nextcloud while it was copied."
+        case .notUploaded(let name, let reason, let left):
             "No link was made: \(name) couldn't be shared.\n\(reason)"
-                + (folder.map { "\nWhat was already uploaded stays in \($0) on your Nextcloud." } ?? "")
-        case .notLinked(let reason, let folder):
-            "No link was made.\n\(reason)\nThe uploaded copies stay in \(folder) on your Nextcloud."
-        case .cancelled(let folder):
-            "No link was made." + (folder.map { " What was already uploaded stays in \($0) on your Nextcloud." } ?? "")
+                + (left.map { "\n\($0.text)" } ?? "")
+        case .notLinked(let reason, let left):
+            "No link was made.\n\(reason)\n\(left?.text ?? "The uploaded copies were removed again.")"
+        case .cancelled(let left): left.map { "No link was made. \($0.text)" } ?? "Nothing was left in Nextcloud."
         case .busy: "Another link is still being made. Wait until it's done, or cancel it."
         case .nothingToShare(let name): "There are no photos in \(name) to share."
         case .sharesFolderMissing(let folder):
@@ -67,6 +78,8 @@ enum NextcloudError: LocalizedError {
                 + "Nextcloud app has synced it; if its disk is disconnected, connect it. You can choose another in Settings ▸ Sharing."
         case .notInNextcloud: "Choose a folder inside your Nextcloud folder, so that Loupe can find it on the server."
         case .inBackup(let folder): "\(folder) belongs to the cloud upload. Choose a folder outside it."
+        case .inConnectedFolder(let folder):
+            "“\(folder)” overlaps a connected folder, where Loupe changes nothing. Choose a separate folder in Settings ▸ Sharing."
         case .notDeletable(let folder, let isPrivate):
             "Loupe doesn't delete anything at “\(folder)” on your Nextcloud: it is, holds, or is inside a folder Loupe uses for "
                 + "something else. Nothing was changed. "
@@ -189,28 +202,64 @@ struct NextcloudAPI: Sendable {
         var id: String
         var size: Int64
         var isFolder: Bool
+        /// In whole seconds.
+        var modified: Date?
     }
 
     /// Uploads under the file's name with `number`, or the next one that is free, and returns the number used. Tries
     /// twice more if the connection or the server has trouble. `isOurs`: the folder was made for this upload, so a file
-    /// of the right size there after a lost answer is this one.
-    func upload(_ file: URL, to folder: String, from first: Int, isOurs: Bool, time: NextcloudTime) async throws -> (item: Item, number: Int) {
+    /// of the right size there after a lost answer is this one. `sent` is told each name the file is sent to, with its
+    /// size, and then if it surely isn't there (`mayBeThere` false). `wasSent`: an earlier try may have arrived.
+    func upload(
+        _ file: URL, to folder: String, from first: Int, isOurs: Bool, wasSent: Bool = false, time: NextcloudTime, sent: Sent
+    ) async throws -> (item: Item, number: Int) {
         guard let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64 else {
             throw NextcloudError.incomplete
         }
-        var number = first, failures = 0, wasSent = false
+        let result = try await put(file, size, to: folder, from: first, isOurs: isOurs, wasSent: wasSent, time: time, sent: sent) { path in
+            try await dav("PUT", path, headers: ["If-None-Match": "*"], file: file).status
+        }
+        guard result.item.size == size else { throw NextcloudError.incomplete }
+        return result
+    }
+
+    /// Copies a file that is on the server already, under the name of `file`, as `upload` does with one that isn't. The
+    /// source is only read. It must have this size and time, or it is "not found" (404). The caller checks the copy's size.
+    func copy(
+        _ source: String, size: Int64, modified: Date, as file: URL, to folder: String, from first: Int, isOurs: Bool,
+        time: NextcloudTime, sent: Sent
+    ) async throws -> (item: Item, number: Int) {
+        try await put(file, size, to: folder, from: first, isOurs: isOurs, wasSent: false, time: time, sent: sent) { path in
+            guard let there = try await info(source), !there.isFolder, there.size == size, let time = there.modified,
+                abs(time.timeIntervalSince(modified)) < 1
+            else { return 404 }
+            return try await dav("COPY", source, headers: ["Destination": address(of: path), "Overwrite": "F"]).status
+        }
+    }
+
+    typealias Sent = @MainActor @Sendable (_ name: String, _ size: Int64, _ mayBeThere: Bool) -> Void
+
+    private func put(
+        _ file: URL, _ size: Int64, to folder: String, from first: Int, isOurs: Bool, wasSent: Bool, time: NextcloudTime, sent: Sent,
+        request: (_ path: String) async throws -> Int
+    ) async throws -> (item: Item, number: Int) {
+        var number = first, failures = 0, wasSent = wasSent
         while number < first + 100 {
-            let path = folder + "/" + CloudFolderSender.numbered(file, number)
+            let name = CloudFolderSender.numbered(file, number), path = folder + "/" + name
             do {
+                let isRepeated = wasSent
                 if wasSent, isOurs, let there = try await info(path), there.size == size { return (there, number) }
                 wasSent = true
-                let status = try await dav("PUT", path, headers: ["If-None-Match": "*"], file: file).status
+                await sent(name, size, true)
+                let status = try await request(path)
+                // Refused, unless an earlier try arrived after all.
+                if (400..<500).contains(status), !isRepeated { await sent(name, size, false) }
                 if status == 412 {
                     (number, wasSent) = (number + 1, false)
                     continue
                 }
                 guard (200..<300).contains(status) else { throw NextcloudError.http(status) }
-                guard let there = try await info(path), there.size == size else { throw NextcloudError.incomplete }
+                guard let there = try await info(path) else { throw NextcloudError.incomplete }
                 return (there, number)
             } catch where failures < 2 && Self.isTemporary(error) {
                 failures += 1
@@ -220,10 +269,10 @@ struct NextcloudAPI: Sendable {
         throw NextcloudError.http(412)
     }
 
-    private static func isTemporary(_ error: any Error) -> Bool {
+    static func isTemporary(_ error: any Error) -> Bool {
         if let error = error as? URLError { return error.code != .cancelled }
         guard case .http(let status)? = error as? NextcloudError else { return false }
-        return status == 423 || (500..<600).contains(status) && status != 507
+        return status == 423 || (500..<600).contains(status) && status != 501 && status != 507
     }
 
     /// Nil while nothing is there.
@@ -271,7 +320,7 @@ struct NextcloudAPI: Sendable {
 
     private func properties(_ path: String, depth: Int) async throws -> [(href: String, item: Item)]? {
         let body = #"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop>"#
-            + "<oc:fileid/><oc:size/><d:resourcetype/></d:prop></d:propfind>"
+            + "<oc:fileid/><oc:size/><d:getlastmodified/><d:resourcetype/></d:prop></d:propfind>"
         let (status, data) = try await dav(
             "PROPFIND", path, headers: ["Depth": "\(depth)", "Content-Type": "application/xml"], body: Data(body.utf8))
         if status == 404 { return nil }
@@ -285,8 +334,17 @@ struct NextcloudAPI: Sendable {
             guard let id = entry.values["fileid"], Int64(id) != nil, let size = entry.values["size"].flatMap({ Int64($0) }),
                 let href = entry.values["href"].flatMap({ URL(string: $0)?.path(percentEncoded: false) })
             else { throw NextcloudError.unexpectedAnswer }
-            return (href, Item(name: (href as NSString).lastPathComponent, id: id, size: size, isFolder: entry.isFolder))
+            return (href, Item(name: (href as NSString).lastPathComponent, id: id, size: size, isFolder: entry.isFolder,
+                               modified: entry.values["getlastmodified"].flatMap(Self.date)))
         }
+    }
+
+    /// `Wed, 16 Dec 2026 09:30:00 GMT`
+    private static func date(_ text: String) -> Date? {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return format.date(from: text)
     }
 
     private final class FileProperties: NSObject, XMLParserDelegate {
@@ -299,7 +357,7 @@ struct NextcloudAPI: Sendable {
         }
         func parser(_: XMLParser, foundCharacters string: String) { text += string }
         func parser(_: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName _: String?) {
-            guard !entries.isEmpty, namespaceURI == "http://owncloud.org/ns" || name == "href" else { return }
+            guard !entries.isEmpty, namespaceURI == "http://owncloud.org/ns" || ["href", "getlastmodified"].contains(name) else { return }
             entries[entries.count - 1].values[name] = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
@@ -354,7 +412,7 @@ struct NextcloudAPI: Sendable {
         guard let url = URL(string: address) else { throw NextcloudError.invalidAddress }
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = method == "PUT" ? 300 : 60  // without progress
+        request.timeoutInterval = ["PUT", "COPY"].contains(method) ? 300 : 60  // without progress
         request.setValue("Loupe", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request

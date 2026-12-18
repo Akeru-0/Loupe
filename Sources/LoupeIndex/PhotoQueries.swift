@@ -38,12 +38,12 @@ extension LibraryIndex {
     public func albumNames() throws -> Set<String> {
         Set(try distinct("SELECT DISTINCT name FROM photo_album"))
     }
-    public func folderPaths() throws -> [String] { try distinct("SELECT DISTINCT folderPath FROM photo ORDER BY folderPath") }
+    public func folderPaths() throws -> [String] { try distinct("SELECT DISTINCT folderPath FROM photo WHERE connectedFolder IS NULL ORDER BY folderPath") }
     /// Photos per folder path (NFC), counting only each folder's own photos.
     public func directMediaCounts() throws -> [String: Int] {
         try dbPool.read { db in
             var counts: [String: Int] = [:]
-            for row in try GRDB.Row.fetchAll(db, sql: "SELECT folderPath, COUNT(*) AS n FROM photo GROUP BY folderPath") {
+            for row in try GRDB.Row.fetchAll(db, sql: "SELECT folderPath, COUNT(*) AS n FROM photo WHERE connectedFolder IS NULL GROUP BY folderPath") {
                 counts[row["folderPath"]] = row["n"]
             }
             return counts
@@ -174,7 +174,8 @@ extension LibraryIndex {
     /// Whether any photo matches the media type (cheap: stops at the first).
     public func hasMedia(_ type: MediaType) throws -> Bool {
         try dbPool.read {
-            try Bool.fetchOne($0, sql: "SELECT EXISTS (SELECT 1 FROM photo p WHERE \(Self.mediaTypeSQL(type)))") ?? false
+            try Bool.fetchOne(
+                $0, sql: "SELECT EXISTS (SELECT 1 FROM photo p WHERE \(Self.mediaTypeSQL(type)) AND \(Self.inTimeline))") ?? false
         }
     }
 
@@ -191,11 +192,28 @@ extension LibraryIndex {
 
     /// Imports: a version whose content was recorded as imported (matched through the hash cache, which keeps
     /// absolute paths; `library_meta` has the root).
-    private static let importedAt = """
+    static let importedAt = """
         (SELECT MAX(r.importedAt) FROM version v \
         JOIN file_hash h ON h.path = (SELECT value FROM library_meta WHERE key = 'root') || '/' || v.path \
         JOIN import_record r ON r.sha256 = h.sha256 WHERE v.photoId = p.id)
         """
+
+    /// Not a photo the library has too, or one of a connected folder that isn't shown in Library.
+    private static let inTimeline = """
+        (p.connectedFolder IS NULL OR (p.isInLibrary = 0 \
+        AND p.connectedFolder IN (SELECT id FROM connected_folder WHERE showsInLibrary = 1)))
+        """
+
+    /// Which photos of connected folders a view may show. What the user marked shows wherever it is from; views about files
+    /// in the library show none.
+    private static func connectedSQL(_ scope: PhotoQuery.Scope) -> String {
+        switch scope {
+        case .all, .recentlyAdded, .mediaType, .edited, .people, .faceGroup, .smartAlbum: inTimeline
+        case .favorites, .tag, .album, .hidden: "(p.connectedFolder IS NULL OR p.isInLibrary = 0)"
+        case .connectedFolder: "p.connectedFolder IS NOT NULL"
+        case .folder, .folderTree, .unsorted, .duplicates, .imports, .recentlyDeleted, .unableToUpload: "p.connectedFolder IS NULL"
+        }
+    }
 
     /// The WHERE conditions on `p` for a query, and their arguments.
     private static func conditions(_ q: PhotoQuery, now: Date) -> (sql: String, args: [any DatabaseValueConvertible]) {
@@ -208,8 +226,12 @@ extension LibraryIndex {
         clauses.append(q.scope == .recentlyDeleted ? inDeleted : "NOT " + inDeleted)
         args.append(contentsOf: [deleted, escapeLike(deleted) + "/%"])
         if q.scope != .recentlyDeleted { clauses.append(q.scope == .hidden ? "p.isHidden = 1" : "p.isHidden = 0") }
+        clauses.append(connectedSQL(q.scope))
         switch q.scope {
         case .all, .hidden, .recentlyDeleted: break
+        case .connectedFolder(let id):
+            clauses.append("p.connectedFolder = ?")
+            args.append(id)
         case .imports: clauses.append("\(importedAt) IS NOT NULL")
         case .unableToUpload: clauses.append("EXISTS (SELECT 1 FROM upload_failure f WHERE f.photoId = p.id)")
         case .people:
@@ -242,9 +264,8 @@ extension LibraryIndex {
             clauses.append("p.folderPath = ''")
         case .mediaType(let type):
             clauses.append(mediaTypeSQL(type))
-        case .recentlyEdited(let days):
-            clauses.append("p.lastEditedAt >= ?")
-            args.append(now.addingTimeInterval(-Double(days) * 86400).timeIntervalSince1970)
+        case .edited:
+            clauses.append("p.lastEditedAt IS NOT NULL")
         case .duplicates:
             clauses.append("EXISTS (SELECT 1 FROM duplicate_member d WHERE d.photoId = p.id)")
         case .folderTree(let path):
@@ -257,12 +278,13 @@ extension LibraryIndex {
         if !text.isEmpty {
             let pattern = "%" + escapeLike(text.precomposedStringWithCanonicalMapping) + "%"
             clauses.append("""
-                (p.stem LIKE ? ESCAPE '\\' OR p.folderPath LIKE ? ESCAPE '\\' \
+                (p.stem LIKE ? ESCAPE '\\' OR (p.connectedFolder IS NULL AND p.folderPath LIKE ? ESCAPE '\\') \
+                OR p.connectedFolder IN (SELECT id FROM connected_folder WHERE name LIKE ? ESCAPE '\\') \
                 OR p.cameraModel LIKE ? ESCAPE '\\' OR p.lensModel LIKE ? ESCAPE '\\' \
                 OR EXISTS (SELECT 1 FROM photo_tag t WHERE t.photoId = p.id AND t.name LIKE ? ESCAPE '\\') \
                 OR EXISTS (SELECT 1 FROM photo_album a WHERE a.photoId = p.id AND a.name LIKE ? ESCAPE '\\'))
                 """)
-            args.append(contentsOf: Array(repeating: pattern, count: 6))
+            args.append(contentsOf: Array(repeating: pattern, count: 7))
         }
         if q.minRating > 0 {
             clauses.append("p.rating >= ?")

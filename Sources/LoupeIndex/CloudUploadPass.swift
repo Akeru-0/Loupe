@@ -31,6 +31,10 @@ final class CloudUploadPass {
         var isOurs: Bool
         var confirmedAt: Double?
         var isEvicted = false
+        /// What both sides had when the copy was made or compared; nil if they never were.
+        var sha256: String?
+        /// When the original was last brought back from the cloud.
+        var downloadedAt: Double?
 
         func isAsLeft(_ stamp: Stamp) -> Bool {
             stamp.size == cloudSize && CloudUploadPass.sameTime(stamp.modified, cloudModified)
@@ -41,7 +45,7 @@ final class CloudUploadPass {
     private enum Slot {
         case free(String)
         /// The file is there already.
-        case same(String, Stamp)
+        case same(String, Stamp, sha256: String?)
         /// Loupe's earlier upload of the file, unchanged since.
         case replaceable(String)
         case taken
@@ -62,6 +66,7 @@ final class CloudUploadPass {
     private let limits: CloudUploadLimits
     private let progress: @Sendable (CloudUploadProgress) -> Void
     private let tracksUploads: Bool
+    private let covering: Set<String>
 
     private var report = CloudUploadReport()
     private var current = Set<String>()
@@ -86,13 +91,14 @@ final class CloudUploadPass {
 
     init(
         index: LibraryIndex, root: URL, destination: URL, folder: String, provider: any CloudProvider,
-        limits: CloudUploadLimits, speed: CloudUploadSpeed, time: CloudUploadTime,
+        limits: CloudUploadLimits, speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = [],
         progress: @escaping @Sendable (CloudUploadProgress) -> Void
     ) {
         self.index = index
         self.root = root
         self.destination = destination
         self.folder = folder
+        self.covering = covering
         self.provider = provider
         self.limits = limits
         self.speed = speed
@@ -139,7 +145,16 @@ final class CloudUploadPass {
 
     private func upload(_ photo: Photo) async throws {
         var stamps: [String: Stamp] = [:]
-        for file in photo.files { stamps[file] = FileHash.stamp(Self.url(file, under: root)) }  // nil: gone since indexed
+        for file in photo.files {
+            // nil: only in the cloud, or gone since indexed
+            guard let stamp = FileHash.stamp(Self.url(file, under: root)) else { continue }
+            stamps[file] = stamp
+            // An original downloaded since the pass began was recorded then.
+            if !isUploaded(file, stamp), let now = try storedRecord(file), now.size == stamp.size, now.modified == stamp.modified {
+                records[file] = now
+                owners[Self.key(now.cloudPath)] = file
+            }
+        }
         var slots: [String: (number: Int, slot: Slot)] = [:]
         var planError: (any Error)?
         do { slots = try await plan(photo, stamps) } catch {
@@ -202,7 +217,7 @@ final class CloudUploadPass {
 
     /// Copies the file to a hidden temp name, checks the bytes, then puts it in place.
     private func upload(_ file: String, _ stamp: Stamp, _ number: Int, _ planned: Slot) async throws {
-        if case .same(let cloudPath, let cloud) = planned { return try recordFound(file, stamp, cloudPath, cloud) }
+        if case .same(let cloudPath, let cloud, let sha) = planned { return try recordFound(file, stamp, cloudPath, cloud, sha) }
         try await makeRoom(for: stamp.size)
         try checkFolderIsThere()  // or it would be created
         let start = time.now()
@@ -215,7 +230,8 @@ final class CloudUploadPass {
         try fm.copyItem(at: source, to: temp)
         // A photo locked in Finder is copied locked, and could be neither renamed nor removed.
         try fm.setAttributes([.immutable: false], ofItemAtPath: temp.path)
-        guard try FileHash.sha256(of: source, uncached: true) == FileHash.sha256(of: temp, uncached: true) else {
+        let sha = try FileHash.sha256(of: source, uncached: true)
+        guard try FileHash.sha256(of: temp, uncached: true) == sha else {
             throw CloudUploadError.copyMismatch(source.lastPathComponent)
         }
         // The folder may have changed since it was looked at; then the file gets the next name that fits.
@@ -223,19 +239,19 @@ final class CloudUploadPass {
         while true {
             try Task.checkCancellation()
             switch slot {
-            case .same(let cloudPath, let cloud):
-                return try recordFound(file, stamp, cloudPath, cloud)
+            case .same(let cloudPath, let cloud, let known):
+                return try recordFound(file, stamp, cloudPath, cloud, known)
             case .replaceable(let cloudPath):
                 let target = Self.url(cloudPath, under: destination)
-                if let cloud = FileHash.stamp(target), records[file]?.isAsLeft(cloud) == true {
+                if let cloud = FileHash.stamp(target), records[file]?.isAsLeft(cloud) == true, try !isOnlyCopy(cloudPath) {
                     // Not `replaceItemAt`, which opens the old copy: one that is only online could be downloaded.
                     guard rename(temp.path, target.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                    return try recordCopy(file, stamp, cloudPath, start: start)
+                    return try recordCopy(file, stamp, cloudPath, sha, start: start)
                 }
             case .free(let cloudPath):
                 do {
                     try fm.moveItem(at: temp, to: Self.url(cloudPath, under: destination))  // never replaces a file
-                    return try recordCopy(file, stamp, cloudPath, start: start)
+                    return try recordCopy(file, stamp, cloudPath, sha, start: start)
                 } catch CocoaError.fileWriteFileExists {}
             case .taken: break
             }
@@ -266,16 +282,21 @@ final class CloudUploadPass {
         let url = Self.url(existing, under: destination)
         guard let cloud = FileHash.stamp(url) else { return .taken }  // a folder
         guard cloud.size == stamp.size || records[file] != nil else { return .taken }
-        if cloud.size == stamp.size, Self.sameTime(cloud.modified, stamp.modified) { return .same(existing, cloud) }
+        if cloud.size == stamp.size, Self.sameTime(cloud.modified, stamp.modified) { return .same(existing, cloud, sha256: nil) }
+        if try isOnlyCopy(existing) { return .taken }
         if let record = records[file], record.isOurs, record.cloudPath == existing, record.isAsLeft(cloud) {
             return .replaceable(existing)
         }
         // Only now: reading a file that is only online downloads it.
         guard cloud.size == stamp.size else { return .taken }
         try await waitForSpace(for: cloud.size)
-        guard try FileHash.sha256(of: url) == FileHash.sha256(of: Self.url(file, under: root)) else { return .taken }
-        return .same(existing, cloud)
+        let sha = try FileHash.sha256(of: url)
+        guard try FileHash.sha256(of: Self.url(file, under: root)) == sha else { return .taken }
+        return .same(existing, cloud, sha256: sha)
     }
+
+    /// An original that isn't on this Mac: never replaced, nor read for a comparison.
+    private func isOnlyCopy(_ cloudPath: String) throws -> Bool { try index.isRecordedOriginal(cloudPath, inFolder: folder) }
 
     /// The file's path as it is in the upload folder, whatever its case: the volume, or another computer's, may not
     /// tell them apart.
@@ -311,10 +332,10 @@ final class CloudUploadPass {
         return "\((path as NSString).deletingPathExtension) (\(number))" + (ext.isEmpty ? "" : ".\(ext)")
     }
 
-    private static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
+    static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
 
     /// Also if one of the times is the other in whole seconds, which is all some servers and volumes keep.
-    private static func sameTime(_ a: Double, _ b: Double) -> Bool {
+    static func sameTime(_ a: Double, _ b: Double) -> Bool {
         abs(a - b) < 0.001 || (abs(a - b) < 1 && (a == a.rounded() || b == b.rounded()))
     }
 
@@ -470,12 +491,19 @@ final class CloudUploadPass {
         records[file].map { $0.size == stamp.size && $0.modified == stamp.modified } ?? false
     }
 
-    private func recordCopy(_ file: String, _ stamp: Stamp, _ cloudPath: String, start: Duration) throws {
+    private func storedRecord(_ file: String) throws -> Record? {
+        try index.dbPool.read {
+            try Record.filter(sql: "folder = ? AND path = ?", arguments: [folder, file]).fetchOne($0)
+        }
+    }
+
+    private func recordCopy(_ file: String, _ stamp: Stamp, _ cloudPath: String, _ sha: String, start: Duration) throws {
         lastCopy = (start, stamp.size)
         let cloud = FileHash.stamp(Self.url(cloudPath, under: destination)) ?? stamp
         try save(Record(
             folder: folder, path: file, size: stamp.size, modified: stamp.modified, cloudPath: cloudPath,
-            cloudSize: cloud.size, cloudModified: cloud.modified, isOurs: true))
+            cloudSize: cloud.size, cloudModified: cloud.modified, isOurs: true, sha256: sha,
+            downloadedAt: records[file]?.downloadedAt))
         let name = (cloudPath as NSString).lastPathComponent, parent = (cloudPath as NSString).deletingLastPathComponent
         if names[parent]?[Self.key(name)]?.contains(name) != true {
             names[parent, default: [:]][Self.key(name), default: []].append(name)
@@ -487,10 +515,10 @@ final class CloudUploadPass {
 
     /// The file was there already. It is Loupe's only if Loupe uploaded it for a photo that has since been moved here
     /// (renamed in case only).
-    private func recordFound(_ file: String, _ stamp: Stamp, _ cloudPath: String, _ cloud: Stamp) throws {
+    private func recordFound(_ file: String, _ stamp: Stamp, _ cloudPath: String, _ cloud: Stamp, _ sha: String?) throws {
         var record = Record(
             folder: folder, path: file, size: stamp.size, modified: stamp.modified, cloudPath: cloudPath,
-            cloudSize: cloud.size, cloudModified: cloud.modified, isOurs: false)
+            cloudSize: cloud.size, cloudModified: cloud.modified, isOurs: false, sha256: sha)
         waiting[file] = nil
         if let owner = owners[Self.key(cloudPath)], owner != file, let old = records[owner], old.isAsLeft(cloud) {
             record.isOurs = old.isOurs
@@ -613,18 +641,21 @@ final class CloudUploadPass {
         }
     }
 
-    /// Every version and each photo's sidecar, outside Recently Deleted.
+    /// Every version and each photo's sidecar, outside Recently Deleted and connected folders. Not a version whose content
+    /// is in a connected cloud folder (`covering`).
     private func listPhotos() throws -> [Photo] {
         let deleted = LibrarySettings.recentlyDeletedFolderName
         let rows = try index.dbPool.read { db in
             try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT p.id, p.stem, v.path FROM version v JOIN photo p ON p.id = v.photoId \
-                    WHERE NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\') ORDER BY p.id, v.id
+                    SELECT p.id, p.stem, v.path, v.size FROM version v JOIN photo p ON p.id = v.photoId \
+                    WHERE p.connectedFolder IS NULL AND NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\') \
+                    ORDER BY p.id, v.id
                     """,
                 arguments: [deleted, LibraryIndex.escapeLike(deleted) + "/%"])
         }
+        let covered = try index.coveredByConnected(rows.map { ($0["path"], $0["size"]) }, root: root, folders: covering)
         var photos: [Photo] = []
         for row in rows {
             let id: Int64 = row["id"], path: String = row["path"], stem: String = row["stem"]
@@ -634,7 +665,7 @@ final class CloudUploadPass {
                 let exists = FileManager.default.fileExists(atPath: Self.url(sidecar, under: root).path)
                 photos.append(Photo(id: id, sidecar: exists ? sidecar : nil))
             }
-            photos[photos.count - 1].versions.append(path)
+            if !covered.contains(path) { photos[photos.count - 1].versions.append(path) }
         }
         return photos
     }

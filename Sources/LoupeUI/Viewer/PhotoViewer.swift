@@ -40,6 +40,7 @@ import SwiftUI
     private(set) var imageFailed = false
     private(set) var player: AVPlayer?
     private(set) var actionEntries: [ActionMenuEntry] = []
+    private(set) var isInCloud = false
     var showsInfo = false
 
     @ObservationIgnored weak var window: NSWindow?
@@ -57,6 +58,8 @@ import SwiftUI
     /// Where the current photo was in the query order, for navigating after it disappeared.
     @ObservationIgnored private var lastIndex = 0
     @ObservationIgnored private var changeObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var cloudObserver: (any NSObjectProtocol)?
+    @ObservationIgnored private var downloadTask: Task<Void, Never>?
 
     init(app: AppModel) { self.app = app }
 
@@ -67,6 +70,11 @@ import SwiftUI
             [weak self] _ in
             MainActor.assumeIsolated { self?.reloadCurrent() }
         }
+        cloudObserver = NotificationCenter.default.addObserver(
+            forName: Library.cloudStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.loadCloudState() }
+        }
         show(app.viewerPhotoID)
     }
 
@@ -74,6 +82,9 @@ import SwiftUI
     func stop() {
         if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
         changeObserver = nil
+        if let cloudObserver { NotificationCenter.default.removeObserver(cloudObserver) }
+        cloudObserver = nil
+        downloadTask?.cancel()
         recordsTask?.cancel()
         for task in prefetchTasks.values { task.cancel() }
         prefetchTasks = [:]
@@ -96,6 +107,8 @@ import SwiftUI
         recordsTask?.cancel()
         records = nil
         isMissing = false
+        isInCloud = false
+        downloadTask?.cancel()
         focus(nil)
         if let cached = cachedRecords[id] {
             apply(cached, keepFocus: false)
@@ -121,19 +134,72 @@ import SwiftUI
     }
 
     private func apply(_ loaded: Records, keepFocus: Bool) {
+        let isNew = records == nil  // also if the library changed while it was being opened
         let sameOrientation = loaded.photo.rotation == records?.photo.rotation
         records = loaded
         isMissing = false
+        loadCloudState()
         if keepFocus, sameOrientation, let current = focusedVersion, loaded.versions.contains(current) {
             rebuildActionEntries()
         } else if keepFocus, !sameOrientation, let current = focusedVersion,
             let rotated = loaded.versions.first(where: { $0.id == current.id })
         {
             focus(rotated)  // same version, turned (its width and height may have swapped)
+        } else if keepFocus, let current = focusedVersion, current.isCloudOnly,
+            let arrived = loaded.versions.first(where: { $0.path == current.path })
+        {
+            focus(arrived)  // its original is here now; the preview stays up until it is decoded
         } else {
             focus(loaded.versions.first(where: \.isDisplay) ?? loaded.versions.first)
         }
         prefetchNeighbours()
+        if isNew {
+            downloadOriginal(of: loaded.photo)
+            if loaded.photo.connectedFolder != nil, let id = loaded.photo.id { app.library?.touchConnected([id]) }
+        }
+    }
+
+    /// Opening a photo brings its original back, if it stays open for a moment. Going on to another photo doesn't stop it.
+    private func downloadOriginal(of photo: PhotoRecord) {
+        downloadTask?.cancel()
+        guard let id = photo.id, photo.cloudID != nil else { return }
+        let app = app
+        downloadTask = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, app.viewerPhotoID == id else { return }
+            app.cloudDownloads.download([id], first: true)
+        }
+    }
+
+    /// The bar over the photo, and what to say if the original can't be had.
+    var download: CloudDownloads.State? { photoID.flatMap { app.cloudDownloads.states[$0] } }
+    var downloadProblem: String? {
+        guard let records, records.photo.cloudID != nil else { return nil }
+        return app.downloadProblem(of: records.photo)
+    }
+
+    /// The badge in the bottom bar and its help; nil without an upload folder, or for a photo that is only here. A phone for
+    /// a photo in a connected folder.
+    var cloudBadge: (symbol: String, help: String)? {
+        if let records, let name = app.connectedName(of: records.photo) {
+            return ("iphone", records.photo.cloudID != nil ? "In \(name) — showing a preview" : "In \(name) — a copy is on this Mac for now")
+        }
+        guard app.uploadFolder != nil, let records else { return nil }
+        if records.photo.cloudID != nil { return ("icloud", "Only in \(app.cloudName) — showing a preview") }
+        return isInCloud ? ("icloud.fill", "In \(app.cloudName), original on this Mac") : nil
+    }
+
+    /// Whether the cloud has the photo, read again for each photo and after each backup pass.
+    private func loadCloudState() {
+        guard let id = photoID, let library = app.library else { return isInCloud = false }
+        let folder = app.uploadFolder.map(CloudUploader.recordedPath), covering = app.coveringFolders
+        Task { [weak self] in
+            let state = await Task.detached {
+                try? library.index.cloudStates(ids: [id], folder: folder, covering: covering)[id]
+            }.value
+            guard let self, self.photoID == id else { return }
+            isInCloud = state == .inCloud
+        }
     }
 
     /// After a library change: re-reads the current photo; its image stays if the focused file didn't change.
@@ -163,17 +229,17 @@ import SwiftUI
         // Within one photo the previous version stays up until the new one is decoded; another photo starts blank.
         if !samePhoto { setImage(nil, version: nil) }
         guard let version, let url = url(of: version) else { return }
-        if Self.isMotion(version.kind) {
+        if Self.isMotion(version) {
             setImage(nil, version: nil)
             let player = AVPlayer(url: url)
             self.player = player
             player.play()
         } else {
-            loadImage(version, url: url)
+            loadImage(version)
         }
     }
 
-    var isStill: Bool { focusedVersion.map { !Self.isMotion($0.kind) } ?? false }
+    var isStill: Bool { focusedVersion.map { !Self.isMotion($0) } ?? false }
 
     /// From the zoom view, for the toolbar's zoom slider; a zoom view being taken down doesn't count.
     func zoomChanged(_ zoom: ViewerZoom) {
@@ -204,19 +270,23 @@ import SwiftUI
         player = nil
     }
 
-    private static func isMotion(_ kind: VersionKind) -> Bool { kind == .video || kind == .live }
+    /// A video that is only in the cloud shows its preview, a still.
+    private static func isMotion(_ version: VersionRecord) -> Bool {
+        !version.isCloudOnly && (version.kind == .video || version.kind == .live)
+    }
 
     /// Thumbnail first (instantly from the grid's memory cache when it has it), then the window-size decode.
-    private func loadImage(_ version: VersionRecord, url: URL) {
+    private func loadImage(_ version: VersionRecord, repairs: Bool = true) {
+        guard let photo = records?.photo, let root = app.library?.location.rootURL else { return }
         let gen = generation
         let maxPixelSize = windowPixelSize()
-        let rotation = photoRotation(of: version)
+        let (file, kind, rotation) = LibraryIndex.picture(of: version, in: photo, root: root)
+        let url = file.url
         let key = Self.key(version, url: url, maxPixelSize: maxPixelSize, rotation: rotation)
         if let full = fullImages[key] {
             setImage(full, version: version.id)
             return
         }
-        let file = MediaFile(url: url, size: version.size, modified: version.modified, created: version.modified)
         let loader = app.thumbnailLoader
         let thumbnails = app.library?.thumbnails
         if image == nil, let thumbnail = loader?.cached(file, rotation: rotation) {
@@ -226,9 +296,9 @@ import SwiftUI
             if self?.image == nil {
                 let thumbnail: CGImage?
                 if let loader {
-                    thumbnail = await loader.image(for: file, kind: version.kind, rotation: rotation)
+                    thumbnail = await loader.image(for: file, kind: kind, rotation: rotation)
                 } else {
-                    thumbnail = await thumbnails?.thumbnail(for: file, kind: version.kind, rotation: rotation)
+                    thumbnail = await thumbnails?.thumbnail(for: file, kind: kind, rotation: rotation)
                 }
                 guard let self, gen == self.generation, !Task.isCancelled else { return }
                 if let thumbnail, self.image == nil { self.setImage(thumbnail, version: version.id) }
@@ -241,7 +311,9 @@ import SwiftUI
             if let full {
                 fullImages[key] = full
                 if !fullResolutionRequested { setImage(full, version: version.id) }
-            } else if imageVersionID != version.id {
+            } else if version.isCloudOnly, repairs, await app.repairPreview(of: version.photoId, onlyQuick: false) {
+                if gen == generation, !Task.isCancelled { loadImage(version, repairs: false) }
+            } else if gen == generation, imageVersionID != version.id {
                 setImage(nil, version: nil)
                 imageFailed = true
             }
@@ -250,8 +322,8 @@ import SwiftUI
 
     /// Zoomed beyond fit: decodes the focused version at its own size (once per focus), replacing the window-size image.
     func requestFullResolution() {
-        guard !fullResolutionRequested, let version = focusedVersion, !Self.isMotion(version.kind),
-            let url = url(of: version)
+        guard !fullResolutionRequested, let version = focusedVersion, !version.isCloudOnly,
+            !Self.isMotion(version), let url = url(of: version)
         else { return }
         let target = min(16384, max(version.pixelWidth ?? 16384, version.pixelHeight ?? 16384))
         guard target > windowPixelSize() else { return }
@@ -312,10 +384,10 @@ import SwiftUI
                     cachedRecords[nid] = loaded
                 }
                 guard let loaded, let display = loaded.versions.first(where: \.isDisplay) ?? loaded.versions.first,
-                    !Self.isMotion(display.kind)
+                    !Self.isMotion(display)
                 else { return }
-                let url = display.url(in: root)
-                let rotation = loaded.photo.rotation
+                let (file, _, rotation) = LibraryIndex.picture(of: display, in: loaded.photo, root: root)
+                let url = file.url
                 let key = Self.key(display, url: url, maxPixelSize: maxPixelSize, rotation: rotation)
                 guard self?.fullImages[key] == nil else { return }
                 let full = await Self.decode(url, maxPixelSize: maxPixelSize, rotation: rotation)
@@ -395,7 +467,7 @@ import SwiftUI
     func contextMenu() -> NSMenu? {
         guard let id = photoID, let records, let version = focusedVersion else { return nil }
         return PhotoContextMenu.make(
-            ids: [id], photos: [records.photo], files: url(of: version).map { [$0] } ?? [],
+            ids: [id], photos: [records.photo], shown: [version],
             actions: [actionEntries], model: app,
             run: { [weak self] in self?.run($0) }, trash: { [weak self] in self?.trash() },
             setHidden: { [weak self] hidden in self?.setHidden(hidden) })
@@ -442,8 +514,9 @@ import SwiftUI
     }
 
     func showInFinder() {
-        guard let version = focusedVersion, let url = url(of: version) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        guard let version = focusedVersion else { return }
+        let app = app
+        Task { await app.showInFinder([version]) }
     }
 
     func rebuildActionEntries() {
@@ -454,7 +527,7 @@ import SwiftUI
         }
         let selection = ActionSelection(
             photos: [records.photo], versions: [photoID: records.versions], focusedVersion: version, root: root)
-        actionEntries = app.registry.actions.flatMap { $0.entries(for: selection) }
+        actionEntries = app.actionEntries(for: selection).flatMap { $0 }
     }
 
     func run(_ perform: @escaping ActionPerform) {
@@ -590,6 +663,7 @@ struct PhotoViewer: View {
 
 private struct ViewerContent: View {
     var viewer: PhotoViewerModel
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         ZStack {
@@ -605,6 +679,30 @@ private struct ViewerContent: View {
             } else if viewer.isMissing {
                 ContentUnavailableView("Photo Unavailable", systemImage: "photo")
             }
+        }
+        .overlay { GeometryReader { downloadBar(in: $0.size) } }
+        .overlay(alignment: .bottom) {
+            if viewer.download == nil, let problem = viewer.downloadProblem {
+                Text(problem)
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 16)
+            }
+        }
+    }
+
+    /// Along the bottom of the picture, where it is when it fits.
+    @ViewBuilder private func downloadBar(in area: CGSize) -> some View {
+        if let download = viewer.download {
+            let photo = ViewerFlight.fitRect(
+                pixelSize: viewer.pixelSize, in: CGRect(origin: .zero, size: area), scale: displayScale)
+            let bar = DownloadBarLayer.frame(in: photo)
+            DownloadBar(state: download)
+                .frame(width: bar.width, height: bar.height)
+                .position(x: bar.midX, y: bar.midY - 6)
+                .allowsHitTesting(false)
         }
     }
 }
@@ -629,6 +727,12 @@ private struct ViewerBottomBar: View {
                 }
                 if viewer.records?.photo.isFavorite == true {
                     Image(systemName: "heart.fill").foregroundStyle(.secondary)
+                }
+                if let badge = viewer.cloudBadge {
+                    Image(systemName: badge.symbol)
+                        .foregroundStyle(.secondary)
+                        .help(badge.help)
+                        .accessibilityLabel(badge.help)
                 }
                 Spacer(minLength: 10)
                 ForEach(viewer.actionEntries) { entry in

@@ -34,7 +34,13 @@ public struct SettingsView: View {
                 }
             }
             Tab("Faces", systemImage: "person.crop.square", value: SettingsTab.faces) { page { FacesSection(model: model, faceModel: model.faceModel) } }
-            Tab("Cloud", systemImage: "icloud", value: SettingsTab.cloud) { page { cloudSection } }
+            Tab("Cloud", systemImage: "icloud", value: SettingsTab.cloud) {
+                page {
+                    cloudSection
+                    if model.uploadFolder != nil { CloudOriginalsSection(model: model) }
+                    ConnectedFoldersSection(model: model)
+                }
+            }
             Tab("Editing", systemImage: "pencil", value: SettingsTab.editing) { page { editingSection } }
             Tab("Sharing", systemImage: "square.and.arrow.up", value: SettingsTab.sharing) { page { sharingSection } }
             Tab("Updates", systemImage: "arrow.down.circle", value: SettingsTab.updates) { page { UpdatesSection(model: model) } }
@@ -148,7 +154,7 @@ public struct SettingsView: View {
             Text("Pick a folder your sync app uploads: iCloud Drive, Nextcloud, Dropbox, Google Drive, OneDrive or a NAS "
                 + "share. Every photo is copied there into its album's folder and checked byte for byte; photos that "
                 + "fail show in Unable to Upload. Once the cloud confirms a copy, it is made online-only to save space; "
-                + "your originals stay on this Mac. This is a copy, not a sync: deleting a photo in Loupe doesn't delete "
+                + "your originals stay on this Mac unless you free up space below. This is a copy, not a sync: deleting a photo in Loupe doesn't delete "
                 + "its upload, and changes in the cloud don't come back. While it uploads, a Mac that is plugged in "
                 + "doesn't go to sleep by itself.")
                 .font(.caption)
@@ -248,6 +254,7 @@ public struct SettingsView: View {
         panel.prompt = "Choose"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
+            do { try model.checkNotConnected(url) } catch { return model.present(error) }
             var s = model.settings
             s.rootPath = url.path
             model.updateSettings(s)

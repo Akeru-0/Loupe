@@ -18,12 +18,33 @@ public actor Library {
     public nonisolated let thumbnails: ThumbnailCache
     public nonisolated let location: any StorageLocation
 
-    private let scanner: LoupeIndex.Scanner
+    let scanner: LoupeIndex.Scanner
+    /// The photos with originals that are only in the cloud (see Library+CloudOriginals.swift).
+    let cloud: CloudRecords
+    /// Connected cloud folders and what is kept about their photos (see Library+ConnectedFolders.swift).
+    let connected: ConnectedStore
+    var connectedStates: [String: ConnectedFolderState] = [:]
+    /// Folders being listed, and those to list again right after.
+    var connectedScans: Set<String> = [], connectedRescans: Set<String> = []
+    /// How long a file that took a recorded one's name must be unchanged before it counts as another file.
+    private(set) var settleDelay: TimeInterval = 30
+    func setSettleDelay(_ delay: TimeInterval) { settleDelay = delay }
+    /// Originals removed from the library that aren't deleted yet (see CloudRemoval/).
+    nonisolated let holding: HoldingFolder
+    /// Whether a scan of the whole library has succeeded since it was opened.
+    private(set) var hasScanned = false
+    var isRemovingOriginals = false
+    /// Found while no removal ran; the next one ends with it.
+    var foundRemovalProblem: RemovalProblem?
+    /// What a removal has just done (tests).
+    var onRemovalStep: @Sendable (RemovalStep) async -> Void = { _ in }
+    func setOnRemovalStep(_ body: @escaping @Sendable (RemovalStep) async -> Void) { onRemovalStep = body }
     public nonisolated let settings: LibrarySettings
     private let registry: FeatureRegistry
     private var watcher: FolderWatcher?
     /// Set by `stop()`: watcher callbacks still queued afterwards are ignored.
     private var isStopped = false
+    var isClosing: Bool { isStopped }
     /// Held by the one import running on this library (`beginImport`/`endImport`).
     private var isImporting = false
     /// Set once `start()`'s initial scan and store sync are done; `waitUntilStarted()` callers wait for it.
@@ -45,21 +66,25 @@ public actor Library {
         index = try LibraryIndex(
             databaseURL: supportDirectory.appendingPathComponent("index-\(digest.prefix(12)).sqlite"))
         thumbnails = ThumbnailCache(directory: cacheDirectory.appendingPathComponent("thumbs", isDirectory: true))
-        scanner = LoupeIndex.Scanner(index: index, location: location, settings: settings)
+        cloud = CloudRecords(index: index, root: location.rootURL)
+        connected = ConnectedStore(index: index, root: location.rootURL)
+        holding = HoldingFolder(root: location.rootURL)
+        scanner = LoupeIndex.Scanner(index: index, location: location, settings: settings, cloud: cloud)
         let root = location.rootURL.path
         try index.dbPool.write { db in
             try db.execute(sql: "INSERT OR REPLACE INTO library_meta(key, value) VALUES ('root', ?)", arguments: [root])
         }
+        try connected.updateIndex()
     }
 
     // MARK: - Serial section
 
-    private func serialized<T>(_ body: () async -> T) async -> T {
+    func serialized<T>(_ body: () async -> T) async -> T {
         await serializedReporting { (await body(), true) }
     }
 
     /// `body` also says whether anything changed; `didChange` is posted only then.
-    private func serializedReporting<T>(_ body: () async -> (T, changed: Bool)) async -> T {
+    func serializedReporting<T>(_ body: () async -> (T, changed: Bool)) async -> T {
         if busy {
             await withCheckedContinuation { waiters.append($0) }
         } else {
@@ -71,7 +96,7 @@ public actor Library {
         return result
     }
 
-    private func log(_ message: String) {
+    nonisolated func log(_ message: String) {
         NotificationCenter.default.post(name: Library.didLog, object: nil, userInfo: ["message": message])
     }
 
@@ -118,11 +143,17 @@ public actor Library {
     func initialSync() async -> ScanReport {
         await serialized {
             var report = ScanReport()
-            do { report = try await scanner.fullScan() } catch { logScanFailure(error) }
+            await undoUnfinishedRemovals()
+            do {
+                report = try await scanner.fullScan()
+                hasScanned = true
+            } catch { logScanFailure(error) }
             logFailed(report)
+            await settleReturnedOriginals()
+            if hasScanned { await settleHolding() }
             scheduleDuplicateRefresh()
             await guardAgainstStaleRevert(photoIDs: report.sidecarChangedPhotoIDs)
-            for id in ((try? index.allPhotos()) ?? []).compactMap(\.id) {
+            for id in ((try? index.allPhotos()) ?? []).filter({ $0.connectedFolder == nil }).compactMap(\.id) {
                 if Task.isCancelled { break }  // the app is replacing this library
                 await syncStores(photoID: id, pushIfUnchanged: true)
             }
@@ -145,8 +176,9 @@ public actor Library {
     }
 
     private func applyLocked(_ changes: [MetadataChange], to photoIDs: [Int64]) async -> [Int64: any Error] {
-        var errors: [Int64: any Error] = [:]
-        for id in photoIDs {
+        let inFolders = (try? index.connected(among: photoIDs)) ?? []
+        var errors = applyToConnected(changes, photoIDs.filter(inFolders.contains))
+        for id in photoIDs where !inFolders.contains(id) {
             do { try await applyOne(changes, to: id) } catch { errors[id] = error }
         }
         return errors
@@ -159,7 +191,8 @@ public actor Library {
         let fm = FileManager.default
         let mediaURLs = group.versions.map(\.file.url).filter { fm.fileExists(atPath: $0.path) }
         // A photo whose files are all gone must not get a fresh sidecar; the next scan removes it.
-        guard !mediaURLs.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        guard !mediaURLs.isEmpty || group.absent != nil else { throw CocoaError(.fileNoSuchFile) }
+        if mediaURLs.isEmpty { try fm.createDirectory(at: group.folder, withIntermediateDirectories: true) }
 
         // A write by LightCraft or anyone else may not have reached the index yet (watcher latency); settle it first,
         // or this write would carry the stale values forward and re-stamp them as ours.
@@ -177,6 +210,13 @@ public actor Library {
         if rotation != oldRotation {
             for v in try index.versions(ofPhoto: id) {
                 guard let vid = v.id else { continue }
+                if v.isCloudOnly {  // can't be read: turned from what is known
+                    let swaps = [rotation, oldRotation].map { Orientation.turn($0)?.swapsDimensions ?? false }
+                    if swaps[0] != swaps[1], v.kind != .video, v.kind != .live {
+                        dimensions.append((vid, MediaInfo(pixelWidth: v.pixelHeight, pixelHeight: v.pixelWidth)))
+                    }
+                    continue
+                }
                 dimensions.append((vid, await MediaInfoReader.read(v.url(in: root), kind: v.kind, rotation: rotation)))
             }
         }
@@ -184,10 +224,10 @@ public actor Library {
             try db.execute(
                 sql: """
                     UPDATE photo SET rating = ?, isFavorite = ?, isHidden = ?, hasLightCraftEdits = ?, sidecarModified = ?,
-                    orientationOverride = ?, rotation = ? WHERE id = ?
+                    orientationOverride = ?, rotation = ?, keepLocal = ?, metadataUnknown = 0 WHERE id = ?
                     """,
                 arguments: [metadata.rating, metadata.isFavorite, metadata.isHidden, metadata.hasLightCraftEdits,
-                            stamp?.timeIntervalSince1970, rotation == nil ? nil : metadata.orientation, rotation, id])
+                            stamp?.timeIntervalSince1970, rotation == nil ? nil : metadata.orientation, rotation, metadata.keepsLocal, id])
             for (vid, info) in dimensions where info.pixelWidth != nil {
                 try db.execute(sql: "UPDATE version SET pixelWidth = ?, pixelHeight = ? WHERE id = ?",
                                arguments: [info.pixelWidth, info.pixelHeight, vid])
@@ -214,7 +254,7 @@ public actor Library {
                 }
             }
         }
-        try await pushToStores(metadata, photoID: id, files: mediaURLs)
+        if !mediaURLs.isEmpty { try await pushToStores(metadata, photoID: id, files: mediaURLs) }
     }
 
     // MARK: - LightCraft stale-revert guard
@@ -284,6 +324,7 @@ public actor Library {
         case .setRating: "rating"
         case .setFavorite: "favorite"
         case .setHidden: "hidden"
+        case .setKeepLocal: "Keep on This Mac"
         case .addTag(let t), .removeTag(let t): "tag \(t)"
         case .addToAlbum(let a), .removeFromAlbum(let a): "album \(a)"
         case .rotate: "orientation"
@@ -321,7 +362,7 @@ public actor Library {
     /// Pulls store-side changes into XMP; with `pushIfUnchanged`, otherwise mirrors the index to the stores.
     /// Returns true if pulled changes were applied.
     @discardableResult
-    private func syncStores(photoID id: Int64, pushIfUnchanged: Bool) async -> Bool {
+    func syncStores(photoID id: Int64, pushIfUnchanged: Bool) async -> Bool {
         guard !registry.metadataStores.isEmpty else { return false }
         do {
             let group = try index.groupFiles(ofPhoto: id, root: location.rootURL)
@@ -384,9 +425,10 @@ public actor Library {
         for id in ids {
             do {
                 let photo = try index.photo(id: id)
+                try refuseConnected(photo)
                 let group = try index.groupFiles(ofPhoto: id, root: root)
                 if FileOperations.sameDirectory(group.folder, destURL) { continue }  // nothing to do
-                let moved = try FileOperations.moveGroup(group, to: destURL, editMarkers: settings.editMarkers)
+                let moved = try moveGroupLocked(group, to: destURL, key: destKey)
                 await carryHashes(zip(group.versions, moved.versions).map { ($0.file.url, $1.file.url) })
                 guard let photo else { continue }
                 report[id] = (photo.folderPath, moved.stem)
@@ -430,8 +472,11 @@ public actor Library {
         for id in ids {
             do {
                 guard let photo = try index.photo(id: id) else { throw CocoaError(.fileNoSuchFile) }
+                try refuseConnected(photo)
+                let group = try index.groupFiles(ofPhoto: id, root: location.rootURL)
+                guard group.absent == nil else { throw CloudOriginalError.notOnThisMac(photo.stem) }
                 try FileOperations.duplicateGroup(
-                    try index.groupFiles(ofPhoto: id, root: location.rootURL), editMarkers: settings.editMarkers)
+                    group, editMarkers: settings.editMarkers, reserved: cloud.names(inFolder: photo.folderPath))
                 rescan.insert(photo.folderPath)
             } catch { errors[id] = error }
         }
@@ -456,8 +501,15 @@ public actor Library {
         for id in ids {
             do {
                 let photo = try index.photo(id: id)
-                trashed += try FileOperations.trashGroup(
-                    try index.groupFiles(ofPhoto: id, root: location.rootURL), trashItem: trashItem)
+                try refuseConnected(photo)
+                var group = try index.groupFiles(ofPhoto: id, root: location.rootURL)
+                if group.absent != nil, !cloud.isWritable { throw CloudRecordsError.readOnly }
+                // Originals waiting in the holding folder go to the Trash with the rest.
+                if group.absent != nil, await putBackHeldLocked(ofPhoto: id) {
+                    group = try index.groupFiles(ofPhoto: id, root: location.rootURL)
+                }
+                trashed += try FileOperations.trashGroup(group, trashItem: trashItem)
+                try forgetOriginals(of: group)
                 if let photo { rescan.insert(photo.folderPath) }
             } catch { errors[id] = error }
         }
@@ -672,15 +724,26 @@ public actor Library {
         let newNFC = newPath.precomposedStringWithCanonicalMapping
         let inside = await photoKeys(inFolderTree: oldNFC)
         let carried = await carriedState(ofPhotos: inside.map(\.id))
-        if PhotoGrouper.stemKey(current) == newKey {
-            // Case or Unicode spelling only: the same entry, so a plain rename is safe (and the only way on APFS).
-            guard rename(url.path, newURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-        } else {
-            let siblings = try fm.contentsOfDirectory(atPath: parent.path)
-            if siblings.contains(where: { PhotoGrouper.stemKey($0) == newKey }) {
-                throw CocoaError(.fileWriteFileExists)
+        let absent = cloud.all().filter { $0.folder == oldNFC || $0.folder.hasPrefix(oldNFC + "/") }
+            .flatMap(\.files).map { file in
+                let parts = file.path.split(separator: "/", omittingEmptySubsequences: false).dropFirst(components.count)
+                return (from: file.path, to: ([newPath] + parts.map(String.init)).joined(separator: "/"))
             }
-            try fm.moveItem(at: url, to: newURL)  // fails if the destination exists
+        try cloud.move(absent)
+        do {
+            if PhotoGrouper.stemKey(current) == newKey {
+                // Case or Unicode spelling only: the same entry, so a plain rename is safe (and the only way on APFS).
+                guard rename(url.path, newURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            } else {
+                let siblings = try fm.contentsOfDirectory(atPath: parent.path)
+                if siblings.contains(where: { PhotoGrouper.stemKey($0) == newKey }) {
+                    throw CocoaError(.fileWriteFileExists)
+                }
+                try fm.moveItem(at: url, to: newURL)  // fails if the destination exists
+            }
+        } catch {
+            try? cloud.move(absent.map { (from: $0.to, to: $0.from) })
+            throw error
         }
         await carryHashes([(url, newURL)])
 
@@ -690,6 +753,7 @@ public actor Library {
             let report = try await scanner.fullScan()
             logFailed(report)
             scanned = report.scannedPhotoIDs
+            await settleReturnedOriginals()
             scheduleDuplicateRefresh()
         } catch { logScanFailure(error) }
         let carry = inside.compactMap { photo in
@@ -741,7 +805,7 @@ public actor Library {
     }
 
     /// Rescans after Loupe's own file work. `carrying`: state of photos that moved (see `carriedState`).
-    private func rescanFolders(
+    func rescanFolders(
         _ folders: Set<String>, carrying carry: [(state: CarriedState, newKey: String)] = []
     ) async {
         var scanned: [Int64] = []
@@ -754,6 +818,7 @@ public actor Library {
                 changed = changed || report.added + report.updated + report.removed > 0
             } catch { logScanFailure(error) }
         }
+        await settleReturnedOriginals()
         if changed { scheduleDuplicateRefresh() }
         await restoreState(carry)
         await syncPhotosWithoutMirrorState(scanned)
@@ -763,7 +828,7 @@ public actor Library {
 
     /// What a photo loses when Loupe moves or renames its files: the scanner indexes it under a new id, and the
     /// old row's store mirror state and stale-revert entries go with the old row.
-    private struct CarriedState: Sendable {
+    struct CarriedState: Sendable {
         var mirror: [(storeId: String, state: Data)] = []
         var pending: [StaleRevertGuard.Pending] = []
     }
@@ -919,6 +984,7 @@ public actor Library {
             }
         }
         if changed { NotificationCenter.default.post(name: Library.duplicatesDidChange, object: self) }
+        await findConnectedInLibrary()
     }
 
     /// Returns once no duplicate refresh is running (tests).
@@ -993,6 +1059,8 @@ public actor Library {
         var directoryChanged = false
         for (url, isDirectoryChange) in changes.folders.map({ ($0, false) }) + changes.directories.map({ ($0, true) }) {
             guard let rel = Self.relativeFolder(Self.realURL(url), root: root) else { continue }
+            // Loupe's own; no album changed.
+            if [".loupe/cloud", ConnectedStore.path].contains(where: { rel == $0 || rel.hasPrefix($0 + "/") }) { continue }
             if rel == ".loupe" || rel.hasPrefix(".loupe/") {
                 albumsChanged = true
                 continue
@@ -1036,6 +1104,7 @@ public actor Library {
             }
             for report in reports { logFailed(report) }
             var changed = reports.contains { $0.added + $0.updated + $0.removed > 0 }
+            if await settleReturnedOriginals() { changed = true }
             if changed { scheduleDuplicateRefresh() }
             let scanned = Set(reports.flatMap(\.scannedPhotoIDs))
             let sidecarChanged = Set(reports.flatMap(\.sidecarChangedPhotoIDs))

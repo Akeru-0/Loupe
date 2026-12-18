@@ -51,6 +51,7 @@ public struct XMPDocument {
 
         var rating: Int?
         var orientation: Int?
+        var keepsLocal = false
         var subjects: [String] = []
         var hierarchical: [String] = []
         var persons: [String] = []
@@ -66,6 +67,12 @@ public struct XMPDocument {
             }
             if orientation == nil, let text = Self.property(d, XMPNamespaces.tiff, "Orientation") {
                 orientation = Self.orientationValue(text)
+            }
+            // Anything but a clear no counts as yes: the original then stays on this Mac.
+            if let text = Self.property(d, XMPNamespaces.loupe, "keepLocal"),
+                !["false", "0"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            {
+                keepsLocal = true
             }
             for child in d.children?.compactMap({ $0 as? XMLElement }) ?? [] {
                 if child.uri == XMPNamespaces.lc { hasLC = true }
@@ -117,7 +124,8 @@ public struct XMPDocument {
         let valid = rating.flatMap { (1...5).contains($0) ? $0 : nil } ?? 0
         metadata = PhotoMetadata(
             rating: valid, tags: Self.unique(tags), albums: albums,
-            isFavorite: isFavorite, isHidden: isHidden, hasLightCraftEdits: hasEdits, orientation: orientation)
+            isFavorite: isFavorite, isHidden: isHidden, hasLightCraftEdits: hasEdits, orientation: orientation,
+            keepsLocal: keepsLocal)
     }
 
     // MARK: - Helpers

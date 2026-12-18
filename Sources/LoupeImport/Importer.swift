@@ -191,7 +191,7 @@ public final class Importer: Sendable {
                     let temps = staged
                     let names: [String]
                     do {
-                        names = try await commit { try self.place(group, temps: temps, digests: digests, in: destination) }
+                        names = try await commit { try self.place(group, temps: temps, digests: digests, in: destination, folder: relative) }
                     } catch is CancellationError {
                         libraryStopped = true  // nothing more can be placed: copy no further groups
                         throw CancellationError()
@@ -250,14 +250,15 @@ public final class Importer: Sendable {
 
     /// Renames the verified temp files into place under the first free `(n)` suffix, chosen against the folder
     /// as it is now, and records them. All or nothing: on error the files already renamed are removed again.
-    private func place(_ group: PhotoGroup, temps: [URL], digests: [String], in destination: URL) throws -> [String] {
+    private func place(_ group: PhotoGroup, temps: [URL], digests: [String], in destination: URL, folder: String) throws -> [String] {
         let fm = FileManager.default
         let files = group.allFiles
         var placed: [URL] = []
         var names: [String] = []
         do {
             let n = try FileOperations.freeStemSuffix(
-                for: files.map(\.lastPathComponent), stem: group.stem, in: destination, editMarkers: settings.editMarkers)
+                for: files.map(\.lastPathComponent), stem: group.stem, in: destination, editMarkers: settings.editMarkers,
+                reserved: try index.cloudOnlyNames(inFolder: folder.precomposedStringWithCanonicalMapping))
             for (source, temp) in zip(files, temps) {
                 let name = try FileOperations.suffixedName(source.lastPathComponent, stem: group.stem, suffix: n)
                 let final = destination.appendingPathComponent(name)

@@ -70,7 +70,7 @@ struct InfoPanel: View {
                         Divider()
                     }
                     row {
-                        Text(content.url.path)
+                        Text(model.connectedName(of: content.photo).map { "\($0) ▸ \(content.url.lastPathComponent)" } ?? content.url.path)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -246,6 +246,6 @@ struct InfoPanel: View {
             .flatMap { try? Data(contentsOf: $0) }.flatMap { try? XMPDocument(data: $0) }
         return Content(
             photo: photo, metadata: (try? index.metadata(ofPhoto: id)) ?? PhotoMetadata(), version: version, url: url,
-            exif: version == nil ? ExifSummary() : ExifSummary(url: url), title: sidecar?.title, caption: sidecar?.caption)
+            exif: version.map { ExifSummary(url: LibraryIndex.picture(of: $0, in: photo, root: root).file.url) } ?? ExifSummary(), title: sidecar?.title, caption: sidecar?.caption)
     }
 }

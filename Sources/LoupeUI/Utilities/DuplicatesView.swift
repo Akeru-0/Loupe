@@ -511,7 +511,7 @@ private struct DuplicateCopyView: View {
 
     private func loadImage() async {
         guard let cell, let library else { return }
-        let loaded = await library.thumbnails.thumbnail(for: cell.displayFile, kind: cell.displayKind, rotation: cell.rotation)
+        let loaded = await library.thumbnails.thumbnail(for: cell.imageFile, kind: cell.imageKind, rotation: cell.imageRotation)
         if !Task.isCancelled { image.wrappedValue = loaded }
     }
 }

@@ -139,10 +139,14 @@ extension AppModel {
 
     /// Copies the photos' files next to them as "<name> copy".
     func duplicate(_ ids: [Int64]) {
-        guard let library, !ids.isEmpty else { return }
+        guard let library, !ids.isEmpty, !refusesConnected(ids.compactMap { try? library.index.photo(id: $0) }) else { return }
         Task {
-            let errors = await library.duplicate(ids)
-            await presentActionErrors(errors, "Couldn't duplicate", library: library)
+            do {
+                try await withOriginals(of: ids) {
+                    let errors = await library.duplicate(ids)
+                    await presentActionErrors(errors, "Couldn't duplicate", library: library)
+                }
+            } catch { present(error) }
         }
     }
 
@@ -178,7 +182,7 @@ extension AppModel {
                 anchor.window != nil
             else { return }
             selection.focusedVersion = focused
-            let share = registry.actions.first { $0.id == "share" }?.entries(for: selection).first { $0.id == "share" }
+            let share = actionEntries(for: selection).joined().first { $0.id == "share" }
             guard let entries = share?.children, !entries.isEmpty else { return }
             let menu = NSMenu()
             menu.autoenablesItems = false

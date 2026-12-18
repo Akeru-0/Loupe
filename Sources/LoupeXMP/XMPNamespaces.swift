@@ -6,6 +6,8 @@ enum XMPNamespaces {
     static let dc = "http://purl.org/dc/elements/1.1/"
     static let lr = "http://ns.adobe.com/lightroom/1.0/"
     static let lc = "http://ns.lightcraft.app/lc/1.0/"
+    /// Loupe's own. LightCraft keeps namespaces it doesn't know byte for byte.
+    static let loupe = "loupe:ns/1.0/"
     static let tiff = "http://ns.adobe.com/tiff/1.0/"
     /// IPTC Extension: `PersonInImage` (people named in the photo, as osxphotos and Photos exports write them).
     static let iptcExt = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"

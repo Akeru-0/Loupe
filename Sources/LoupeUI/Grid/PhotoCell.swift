@@ -167,14 +167,14 @@ final class PhotoCell: NSCollectionViewItem {
 
     /// Shows `info` for `id`. The thumbnail is reloaded only if the display file or its orientation changed, or the
     /// tile grew past what the small thumbnail covers. `smallOnly`: the small thumbnail is all this tile needs.
-    func configure(id: Int64, info: CellInfo?, loader: ThumbnailLoader?, smallOnly: Bool = false) {
-        let sameFile = photoID == id && info != nil && info?.displayFile == self.info?.displayFile
-            && info?.rotation == self.info?.rotation
+    func configure(id: Int64, info: CellInfo?, loader: ThumbnailLoader?, smallOnly: Bool = false, showsCloud: Bool = false) {
+        let sameFile = photoID == id && info != nil && info?.imageFile == self.info?.imageFile
+            && info?.imageRotation == self.info?.imageRotation
         let grew = sameFile && self.smallOnly && !smallOnly
         photoID = id
         self.info = info
         self.smallOnly = smallOnly
-        cellView.show(info)
+        cellView.show(info, showsCloud: showsCloud)
         guard !sameFile || grew else { return }
         loadTask?.cancel()
         loadTask = nil
@@ -182,32 +182,44 @@ final class PhotoCell: NSCollectionViewItem {
             cellView.setImage(nil, failed: false)
             return
         }
-        if let image = loader.cached(info.displayFile, rotation: info.rotation) {
+        if let image = loader.cached(info.imageFile, rotation: info.imageRotation) {
             cellView.setImage(image, failed: false)
             return
         }
         // The small thumbnail at once, the thumbnail when it's loaded (unless the small one is all the tile needs).
-        let micro = loader.cachedMicro(info.displayFile, rotation: info.rotation)
+        let micro = loader.cachedMicro(info.imageFile, rotation: info.imageRotation)
         if !grew { cellView.setImage(micro, failed: false) }  // growing: the small one stays up until the big one is in
-        let file = info.displayFile, rotation = info.rotation
+        let file = info.imageFile, rotation = info.imageRotation
         loadTask = Task { [weak self] in
             if micro == nil {
-                let tiny = await loader.micro(for: file, kind: info.displayKind, rotation: rotation, make: smallOnly)
-                if !Task.isCancelled, let self, self.info?.displayFile == file, self.info?.rotation == rotation,
+                let tiny = await loader.micro(for: file, kind: info.imageKind, rotation: rotation, make: smallOnly)
+                if !Task.isCancelled, let self, self.info?.imageFile == file, self.info?.imageRotation == rotation,
                     self.cellView.image == nil
                 {
                     // Far out, the small one is all there is: none means the photo can't be shown.
                     if tiny != nil || smallOnly { self.cellView.setImage(tiny, failed: tiny == nil) }
+                    if tiny == nil, smallOnly { self.missPreview() }
                 }
             }
             guard !Task.isCancelled, !smallOnly else { return }
-            let image = await loader.image(for: file, kind: info.displayKind, rotation: rotation)
+            let image = await loader.image(for: file, kind: info.imageKind, rotation: rotation)
             // A reused cell never shows another photo's thumbnail: the task is cancelled on reuse, and the file must match.
-            guard !Task.isCancelled, let self, self.info?.displayFile == file, self.info?.rotation == rotation
+            guard !Task.isCancelled, let self, self.info?.imageFile == file, self.info?.imageRotation == rotation
             else { return }
             self.cellView.setImage(image, failed: image == nil)
+            if image == nil { self.missPreview() }
         }
     }
+
+    /// The preview of a photo that is only in the cloud can't be shown.
+    var onMissingPreview: (Int64) -> Void = { _ in }
+
+    private func missPreview() {
+        if let photoID, info?.preview != nil { onMissingPreview(photoID) }
+    }
+
+    /// The progress bar while the photo's original is being downloaded.
+    func showDownload(_ state: CloudDownloads.State?) { cellView.showDownload(state) }
 
     override func prepareForReuse() {
         super.prepareForReuse()
@@ -217,6 +229,7 @@ final class PhotoCell: NSCollectionViewItem {
         info = nil
         cellView.setImage(nil, failed: false)
         cellView.show(nil)
+        cellView.showDownload(nil)
     }
 }
 
@@ -229,6 +242,10 @@ final class PhotoCellView: NSView {
     private let rating = CALayer()
     private let heart = CALayer()
     private let edits = CALayer()
+    private let cloud = CALayer()
+    private var cloudSymbol = ""
+    /// Made for the first download; most tiles never have one.
+    private(set) var bar: DownloadBarLayer?
     private let placeholder = CALayer()
     private var kindsText = ""
     private var ratingText = ""
@@ -236,6 +253,8 @@ final class PhotoCellView: NSView {
     /// Pixel size of the shown thumbnail; nil until it loads (a rounded square placeholder until then).
     private var imageSize: CGSize?
     private(set) var image: CGImage?
+    /// Of `image`, made when the badges first need it.
+    private var brightness: BrightnessMap?
 
     var photoFrame: CGRect { Self.photoRect(for: imageSize, in: bounds) }
 
@@ -260,7 +279,7 @@ final class PhotoCellView: NSView {
         imageLayer.actions = noAnimation
         layer?.addSublayer(imageLayer)
 
-        for badge in [placeholder, kinds, rating, heart, edits] {
+        for badge in [placeholder, kinds, rating, heart, edits, cloud] {
             badge.actions = noAnimation
             badge.contentsGravity = .center
             badge.isHidden = true
@@ -281,6 +300,10 @@ final class PhotoCellView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     func setImage(_ image: CGImage?, failed: Bool) {
+        if image !== self.image {
+            brightness = nil
+            needsLayout = true  // the badges may need the other color
+        }
         self.image = image
         imageLayer.contents = image
         let size = image.map { CGSize(width: $0.width, height: $0.height) }
@@ -307,13 +330,62 @@ final class PhotoCellView: NSView {
         min(10, max(3, min(photo.width, photo.height) * 0.05))
     }
 
-    func show(_ info: CellInfo?) {
+    /// The badges' frames without their shadows (tests: the bar keeps clear of them).
+    var badgeFrames: [CGRect] {
+        [kinds, rating, heart, edits, cloud].filter { !$0.isHidden }.map { $0.frame.insetBy(dx: BadgeImages.margin, dy: BadgeImages.margin) }
+    }
+
+    /// The visible badges' pictures, in the order of `badgeFrames` (for tests).
+    var badgePictures: [CGImage] {
+        [kinds, rating, heart, edits, cloud].filter { !$0.isHidden }.map { $0.contents as! CGImage }
+    }
+
+    /// Whether the photo is light in `area` (in the view's coordinates), so that a badge there has to be black.
+    private func isLight(_ area: CGRect, of photo: CGRect) -> Bool {
+        guard let image, photo.width > 0, photo.height > 0 else { return false }
+        if brightness == nil { brightness = BrightnessMap(image) }
+        let unit = CGRect(x: (area.minX - photo.minX) / photo.width, y: (area.minY - photo.minY) / photo.height,
+                          width: area.width / photo.width, height: area.height / photo.height)
+        return (brightness?.average(in: unit) ?? 0) > 0.85  // black only on near-white: white badges pop more
+    }
+
+    func showDownload(_ state: CloudDownloads.State?) {
+        guard state != bar?.state else { return }
+        let bar = bar ?? DownloadBarLayer()
+        if self.bar == nil {
+            self.bar = bar
+            layer?.addSublayer(bar)
+            needsLayout = true
+        }
+        bar.show(state)
+        setAccessibilityValue(state?.text ?? cloudText)
+    }
+
+    private var cloudText: String? {
+        switch cloudSymbol {
+        case "icloud.fill": "In the cloud and on this Mac"
+        case "icloud": "Only in the cloud"
+        case "iphone": "In a connected folder"
+        default: nil
+        }
+    }
+
+    /// `showsCloud`: an upload folder is set. A photo in a connected folder has a phone in the cloud's place.
+    func show(_ info: CellInfo?, showsCloud: Bool = false) {
+        let cloudState = showsCloud ? info?.cloudState ?? CloudState.none : CloudState.none
+        let cloudSymbol = switch cloudState {
+        case _ where info?.connectedFolder != nil: "iphone"
+        case .inCloud: "icloud.fill"
+        case .onlyInCloud: "icloud"
+        case .none: ""
+        }
         let kindsText = info?.badges.joined(separator: " ") ?? ""
         let ratingText = (info?.rating ?? 0) > 0 ? "★\(info!.rating)" : ""
-        let favorite = info?.isFavorite == true, edited = info?.hasLightCraftEdits == true
+        let favorite = info?.isFavorite == true, edited = info?.isEdited == true
         if kindsText != self.kindsText || ratingText != self.ratingText || favorite == heart.isHidden
-            || edited == edits.isHidden
+            || edited == edits.isHidden || cloudSymbol != self.cloudSymbol
         {
+            self.cloudSymbol = cloudSymbol
             self.kindsText = kindsText
             self.ratingText = ratingText
             heart.isHidden = !favorite
@@ -321,6 +393,7 @@ final class PhotoCellView: NSView {
             needsLayout = true
         }
         setAccessibilityLabel(info?.displayFile.url.deletingPathExtension().lastPathComponent)
+        setAccessibilityValue(bar?.state?.text ?? cloudText)
     }
 
     override func updateLayer() {
@@ -343,36 +416,58 @@ final class PhotoCellView: NSView {
         let scale = window?.backingScaleFactor ?? 2
         let inset: CGFloat = 5 - BadgeImages.margin
         let tiny = photo.width < 56
-        func place(_ layer: CALayer, _ picture: BadgeImages.Picture?, _ origin: (CGSize) -> CGPoint) {
-            guard let picture else { return layer.isHidden = true }
-            layer.contents = picture.image
+        /// `picture` makes it in white or black, whichever is readable on the photo in `area` (nil: where the badge is).
+        func place(_ layer: CALayer, in area: CGRect? = nil, _ picture: (_ isBlack: Bool) -> BadgeImages.Picture?, _ origin: (CGSize) -> CGPoint) {
+            guard let white = picture(false) else { return layer.isHidden = true }
+            let frame = CGRect(origin: origin(white.size), size: white.size)  // the same size in black
+            let isBlack = isLight(area ?? frame.insetBy(dx: BadgeImages.margin, dy: BadgeImages.margin), of: photo)
+            layer.contents = (isBlack ? picture(true) ?? white : white).image
             layer.contentsScale = scale
-            layer.frame = CGRect(origin: origin(picture.size), size: picture.size)
+            layer.frame = frame
         }
-        place(kinds, tiny || kindsText.isEmpty ? nil : BadgeImages.text(kindsText, scale: scale)) {
+        // The cloud in the corner, then the heart to its left, with their centers on one line.
+        // Side by side, so they share a color.
+        var heartMaxX = photo.maxX - inset
+        let cornerWidth: CGFloat = heart.isHidden || cloudSymbol.isEmpty ? 18 : 34
+        let corner = CGRect(x: photo.maxX - cornerWidth, y: photo.minY + 4, width: cornerWidth, height: 15)
+        if !tiny, !cloudSymbol.isEmpty, let picture = BadgeImages.symbol(cloudSymbol, scale: scale) {
+            cloud.isHidden = false
+            // 2 points down: the heart is taller, and drawn low in its picture. The phone is as tall as the heart.
+            let down: CGFloat = cloudSymbol == "iphone" ? 0 : 2
+            place(cloud, in: corner, { BadgeImages.symbol(cloudSymbol, scale: scale, isBlack: $0) }) { CGPoint(x: heartMaxX - $0.width, y: photo.minY + inset + down) }
+            heartMaxX -= picture.size.width - BadgeImages.margin
+        } else {
+            cloud.isHidden = true
+        }
+        bar?.frame = DownloadBarLayer.frame(in: photo)
+        place(kinds, { tiny || kindsText.isEmpty ? nil : BadgeImages.text(kindsText, scale: scale, isBlack: $0) }) {
             CGPoint(x: photo.minX + inset, y: photo.maxY - inset - $0.height)
         }
         if !tiny, !kindsText.isEmpty { kinds.isHidden = false }
-        place(rating, tiny || ratingText.isEmpty ? nil : BadgeImages.text(ratingText, scale: scale)) {
+        place(rating, { tiny || ratingText.isEmpty ? nil : BadgeImages.text(ratingText, scale: scale, isBlack: $0) }) {
             CGPoint(x: photo.maxX - inset - $0.width, y: photo.maxY - inset - $0.height)
         }
         if !tiny, !ratingText.isEmpty { rating.isHidden = false }
         if !heart.isHidden {
-            place(heart, BadgeImages.symbol("heart.fill", scale: scale)) { CGPoint(x: photo.maxX - inset - $0.width, y: photo.minY + inset) }
+            place(heart, in: corner, { BadgeImages.symbol("heart.fill", scale: scale, isBlack: $0) }) {
+                CGPoint(x: heartMaxX - $0.width, y: photo.minY + inset)
+            }
         }
         if !edits.isHidden {
-            place(edits, BadgeImages.symbol("slider.horizontal.3", scale: scale)) { _ in CGPoint(x: photo.minX + inset, y: photo.minY + inset) }
+            place(edits, { BadgeImages.symbol("slider.horizontal.3", scale: scale, isBlack: $0) }) { _ in
+                CGPoint(x: photo.minX + inset, y: photo.minY + inset)
+            }
         }
         placeholder.isHidden = !failed
         if failed {
-            place(placeholder, BadgeImages.placeholder(scale: scale)) {
+            place(placeholder, { _ in BadgeImages.placeholder(scale: scale) }) {
                 CGPoint(x: photo.midX - $0.width / 2, y: photo.midY - $0.height / 2)
             }
         }
     }
 }
 
-/// The badges' pictures, drawn once per text or symbol and screen scale, white with a soft dark shadow, so a tile
+/// The badges' pictures, drawn once per text or symbol and screen scale, white with a soft dark shadow, or black with a light one, so a tile
 /// shows them without laying out text or rendering a shadow every frame.
 @MainActor enum BadgeImages {
     struct Picture {
@@ -385,20 +480,20 @@ final class PhotoCellView: NSView {
     static let margin: CGFloat = 3
     private static var cache: [String: Picture] = [:]
 
-    static func text(_ text: String, scale: CGFloat) -> Picture? {
-        picture("t|\(text)|\(scale)", scale: scale) {
+    static func text(_ text: String, scale: CGFloat, isBlack: Bool = false) -> Picture? {
+        picture("t|\(text)|\(scale)|\(isBlack)", scale: scale, isBlack: isBlack) {
             let attributes: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 10, weight: .semibold), .foregroundColor: isBlack ? NSColor.black : .white,
             ]
             let string = NSAttributedString(string: text, attributes: attributes)
             return (string.size(), { string.draw(at: $0) })
         }
     }
 
-    static func symbol(_ name: String, scale: CGFloat) -> Picture? {
-        picture("s|\(name)|\(scale)", scale: scale) {
+    static func symbol(_ name: String, scale: CGFloat, isBlack: Bool = false) -> Picture? {
+        picture("s|\(name)|\(scale)|\(isBlack)", scale: scale, isBlack: isBlack) {
             let configuration = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-                .applying(.init(paletteColors: [.white]))
+                .applying(.init(paletteColors: [isBlack ? .black : .white]))
             guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
                 .withSymbolConfiguration(configuration)
             else { return (.zero, { _ in }) }
@@ -438,7 +533,7 @@ final class PhotoCellView: NSView {
     }
 
     private static func picture(
-        _ key: String, scale: CGFloat, shadow: Bool = true, make: () -> (CGSize, (CGPoint) -> Void)
+        _ key: String, scale: CGFloat, shadow: Bool = true, isBlack: Bool = false, make: () -> (CGSize, (CGPoint) -> Void)
     ) -> Picture? {
         if let cached = cache[key] { return cached }
         let (content, draw) = make()
@@ -456,7 +551,7 @@ final class PhotoCellView: NSView {
             let s = NSShadow()
             s.shadowBlurRadius = 2
             s.shadowOffset = .zero
-            s.shadowColor = NSColor.black.withAlphaComponent(0.7)
+            s.shadowColor = (isBlack ? NSColor.white : .black).withAlphaComponent(0.7)
             s.set()
         }
         draw(CGPoint(x: margin, y: margin))
@@ -465,5 +560,38 @@ final class PhotoCellView: NSView {
         let picture = Picture(image: image, size: size)
         cache[key] = picture
         return picture
+    }
+}
+
+/// How light a picture is in each part of it: a tiny gray copy.
+struct BrightnessMap {
+    private static let side = 24
+    private let pixels: [UInt8]
+
+    init?(_ image: CGImage) {
+        let side = Self.side
+        var pixels = [UInt8](repeating: 0, count: side * side)
+        let isDrawn = pixels.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side,
+                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard isDrawn else { return nil }
+        self.pixels = pixels
+    }
+
+    /// 0 (black) to 1 (white). `area` in parts of the picture, from its top left.
+    func average(in area: CGRect) -> CGFloat {
+        func range(_ from: CGFloat, _ to: CGFloat) -> ClosedRange<Int> {
+            let first = min(max(Int(from * CGFloat(Self.side)), 0), Self.side - 1)
+            return first...min(max(Int((to * CGFloat(Self.side)).rounded(.up)) - 1, first), Self.side - 1)
+        }
+        let columns = range(area.minX, area.maxX), rows = range(area.minY, area.maxY)
+        let sum = rows.reduce(0) { sum, y in columns.reduce(sum) { $0 + Int(pixels[y * Self.side + $1]) } }
+        return CGFloat(sum) / CGFloat(rows.count * columns.count * 255)
     }
 }

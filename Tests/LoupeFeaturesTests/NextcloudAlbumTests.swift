@@ -110,6 +110,19 @@ import Testing
         try nextcloud.setSharesFolder(cloud.appendingPathComponent("Disk"))
     }
 
+    @Test func copiesNeverGoIntoAConnectedFolder() async throws {
+        let phone = cloud.appendingPathComponent("Disk/Shared")
+        #expect(!nextcloud.putsCopies(in: phone))
+        try nextcloud.setSharesFolder(phone)
+        #expect(nextcloud.putsCopies(in: phone) && nextcloud.putsCopies(in: cloud.appendingPathComponent("Disk")))
+        nextcloud.connectedFolders = { [phone] }
+        #expect(throws: (any Error).self) { try nextcloud.setSharesFolder(phone.appendingPathComponent("New")) }
+        // Not even if it was chosen before.
+        try await share("Trip", ["a.jpg"])
+        #expect(context.presented.count == 1 && context.presented[0].contains("connected folder"))
+        #expect(server.calls("PUT").isEmpty && server.calls("MKCOL").isEmpty)
+    }
+
     /// What 1.6 kept in the Keychain has no folders and no copies.
     @Test func anAccountKeptBeforeThisStillLoads() async throws {
         try secrets.write(Data("""
@@ -230,7 +243,8 @@ import Testing
         server.answer = { $0.method == "PUT" && $0.url.hasSuffix("b.jpg") ? (status, [:], "") : nil }
         try await share("Trip", ["a.jpg", "b.jpg", "c.jpg"])
         #expect(server.calls("PUT").count == 2 && context.confirms.count == 1 && context.copied.isEmpty)
-        #expect(context.presented.count == 1 && context.presented[0].contains("Loupe Shares/Trip \(day)"))
+        #expect(context.presented.count == 1 && !context.presented[0].contains("Loupe Shares"))
+        #expect(server.files.isEmpty && server.folders == ["Loupe%20Shares"])
     }
 
     @Test func aLostConnectionIsNotTriedForEveryPhoto() async throws {
@@ -255,8 +269,8 @@ import Testing
         nextcloud.cancelLink()
         try await running.value
         #expect(nextcloud.progress == nil && context.copied.isEmpty && server.calls("POST").isEmpty && context.presented.count == 1)
-        #expect(context.notices.last?.contains("Loupe Shares/Trip \(day)") == true && context.logs.last == context.notices.last)
-        #expect(names == ["Loupe Shares/Trip \(day)/a.jpg"])
+        #expect(context.notices.last == "Cancelled. Nothing was left in Nextcloud." && context.logs.last == context.notices.last)
+        #expect(server.files.isEmpty && server.folders == ["Loupe%20Shares"])
         #expect(try fm.contentsOfDirectory(atPath: dir.appendingPathComponent("out").path).isEmpty)
 
         server.hangs = nil
@@ -276,7 +290,7 @@ import Testing
         try await wait { server.calls("PROPFIND").count == 1 }
         nextcloud.cancelLink()
         try await running.value
-        #expect(context.notices.last?.contains("stays in Family") == true && context.copied.isEmpty)
+        #expect(context.notices.last?.contains("stay in Family") == true && context.copied.isEmpty)
     }
 
     /// Once the link is being made it's too late: it could exist without Loupe knowing it.
@@ -758,5 +772,202 @@ import Testing
             #expect(nextcloud.links.contains(link))
         }
         #expect(server.calls("DELETE").isEmpty && context.confirms.isEmpty)
+    }
+
+    // MARK: Removing what an upload left when no link comes of it
+
+    private let nothingLeft = "Cancelled. Nothing was left in Nextcloud."
+    /// Cancels `work` once the server has been asked to take `file`.
+    private func cancel(at file: String, _ work: @escaping @MainActor () async throws -> Void) async throws {
+        let before = server.calls("PUT").count
+        if server.hangs == nil { server.hangs = { $0.method == "PUT" && $0.url.hasSuffix(file) } }
+        let running = Task { try await work() }
+        try await wait { server.calls("PUT").count > before && server.calls("PUT").last?.url.hasSuffix(file) == true }
+        nextcloud.cancelLink()
+        try await running.value
+        server.hangs = nil
+    }
+    private func shareOne(_ path: String = "a.jpg", private isPrivate: Bool = false) async throws {
+        let menu = try shareMenu([path]).children
+        let entry = menu.first { $0.id == (isPrivate ? "share.nextcloud.private" : "share.nextcloud.public") }
+        do { try await entry?.children.first?.perform?(context) } catch { context.present(error) }
+    }
+
+    @Test func cancellingRemovesOnlyThisUpload() async throws {
+        server.folders = ["Loupe%20Shares", tripFolder]
+        server.files = [tripFolder + "/a.jpg": Data("before".utf8), "Loupe%20Shares/b.jpg": Data("before".utf8)]
+        for id in ["public", "password"] {
+            context.passwords = [LinkPassword(password: "x", endDate: nil)]
+            try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"], id: id) }
+            #expect(context.notices.last == nothingLeft)
+            #expect(names == ["Loupe Shares/Trip \(day)/a.jpg", "Loupe Shares/b.jpg"] && server.folders == ["Loupe%20Shares", tripFolder])
+        }
+        try usePrivateFolder()
+        try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"], id: "private") }
+        #expect(context.notices.last == nothingLeft && server.folders == ["Disk", "Disk/Family"])
+        #expect(context.copied.isEmpty && nextcloud.links.isEmpty && context.presented.isEmpty)
+    }
+
+    @Test func decliningTheRestRemovesWhatArrived() async throws {
+        server.answer = { $0.method == "PUT" && $0.url.hasSuffix("b.jpg") ? (500, [:], "") : nil }
+        context.answers = [true, false]
+        try await share("Trip", ["a.jpg", "b.jpg"])
+        #expect(context.confirms.count == 2 && context.notices.last == nothingLeft && context.presented.isEmpty)
+        #expect(server.files.isEmpty && server.folders == ["Loupe%20Shares"])
+    }
+
+    @Test func givingUpOnThePasswordRemovesTheCopies() async throws {
+        server.answer = { $0.method == "POST" ? FakeNextcloud.ocs("[]", code: 400, message: "Too weak") : nil }
+        context.passwords = [LinkPassword(password: "x", endDate: nil)]  // and none when asked again
+        try await share("Trip", ["a.jpg"], id: "password")
+        #expect(context.presented.count == 1 && context.presented[0].contains("Too weak") && context.presented[0].contains("removed"))
+        #expect(server.files.isEmpty && server.folders == ["Loupe%20Shares"])
+    }
+
+    @Test func aSingleCopyIsRemovedWhenNoLinkIsMade() async throws {
+        server.files["Loupe%20Shares/other.jpg"] = Data("other".utf8)
+        server.answer = { $0.method == "POST" ? FakeNextcloud.ocs("[]", code: 403, message: "No") : nil }
+        try await shareOne()
+        #expect(names == ["Loupe Shares/other.jpg"] && context.presented.count == 1)
+    }
+
+    /// The share was made, but the answer got lost: it may be in use.
+    @Test func copiesOfALostLinkStay() async throws {
+        for single in [true, false] {
+            let path = single ? "Loupe%20Shares/a.jpg" : tripFolder
+            server.answer = { [server] in
+                guard $0.method == "POST" else { return nil }
+                server.sharedElsewhere = [path]
+                throw URLError(.networkConnectionLost)
+            }
+            if single { try await shareOne() } else { try await share("Trip", ["a.jpg"]) }
+            #expect(server.files[single ? path : path + "/a.jpg"] != nil)
+            #expect(context.presented.last?.contains("shared in Nextcloud") == true)
+            #expect(context.presented.last?.contains(path.removingPercentEncoding!.components(separatedBy: "/a.jpg")[0]) == true)
+        }
+        #expect(server.calls("DELETE").isEmpty)
+    }
+
+    /// When that can't be found out either.
+    @Test func copiesStayWhenSharesCantBeChecked() async throws {
+        server.answer = {
+            if $0.method == "POST" { throw URLError(.networkConnectionLost) }
+            return $0.url.contains("shares?path=") ? (500, [:], "") : nil
+        }
+        try await share("Trip", ["a.jpg"])
+        #expect(names.count == 1 && server.calls("DELETE").isEmpty && context.presented[0].contains("Loupe Shares/Trip \(day)"))
+    }
+
+    /// The server had all of it when the cancel came, so it is there without Loupe knowing its id.
+    @Test func aCutOffFileIsFoundInTheNewFolder() async throws {
+        server.hangs = { [server] in
+            guard $0.method == "PUT", $0.url.hasSuffix("b.jpg") else { return false }
+            server.files[String($0.url.dropFirst(FakeNextcloud.root.count + 1))] = try? Data(contentsOf: $0.file!)
+            return true
+        }
+        try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"]) }
+        #expect(context.notices.last == nothingLeft && server.files.isEmpty && server.folders == ["Loupe%20Shares"])
+    }
+
+    @Test func anotherFileAtThatNameStays() async throws {
+        let folder = tripFolder
+        server.hangs = { [server] in
+            guard $0.method == "PUT", $0.url.hasSuffix("b.jpg") else { return false }
+            server.files[folder + "/b.jpg"] = Data("theirs".utf8)
+            return true
+        }
+        try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"]) }
+        #expect(names == ["Loupe Shares/Trip \(day)/b.jpg"])
+        #expect(context.notices.last?.contains("Loupe Shares/Trip \(day)") == true)
+    }
+
+    /// Straight in the shares folder it could be anyone's.
+    @Test func aCutOffSingleFileStaysAndIsNamed() async throws {
+        for isPrivate in [false, true] {
+            if isPrivate { try usePrivateFolder() }
+            let parent = isPrivate ? "Disk/Family" : "Loupe Shares"
+            server.hangs = { [server] in
+                guard $0.method == "PUT" else { return false }
+                server.files[String($0.url.dropFirst(FakeNextcloud.root.count + 1))] = try? Data(contentsOf: $0.file!)
+                return true
+            }
+            try await cancel(at: "a.jpg") { try await shareOne(private: isPrivate) }
+            #expect(names.contains(parent + "/a.jpg") && server.calls("DELETE").isEmpty)
+            #expect(context.notices.last?.contains("a.jpg") == true && context.notices.last?.contains(parent) == true)
+        }
+        // One that never arrived needs no mention.
+        server.files = [:]
+        try await cancel(at: "a.jpg") { try await shareOne() }
+        #expect(context.notices.last == nothingLeft)
+    }
+
+    /// A name that was taken before isn't this upload's.
+    @Test func aTakenNameIsNotSuspected() async throws {
+        server.files["Loupe%20Shares/a.jpg"] = Data("before".utf8)
+        try await cancel(at: NextcloudAPI.encoded("a (2).jpg")) { try await shareOne() }
+        #expect(names == ["Loupe Shares/a.jpg"] && context.notices.last == nothingLeft)
+    }
+
+    @Test func whatOthersDidMeanwhileStays() async throws {
+        let folder = tripFolder
+        let changes: [@Sendable (FakeNextcloud) -> Void] = [
+            { $0.files[folder + "/theirs.txt"] = Data("theirs".utf8) }, { $0.ids[folder + "/a.jpg"] = "999" },
+            { $0.files[folder + "/a.jpg"] = Data("edited".utf8) }, { $0.ids[folder] = "999" },
+            { $0.sharedElsewhere = [folder + "/a.jpg"] },
+        ]
+        for change in changes {
+            server.hangs = { [server] in
+                guard $0.method == "PUT", $0.url.hasSuffix("b.jpg") else { return false }
+                change(server)
+                return true
+            }
+            try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"]) }
+            #expect(server.files.count == 1 && server.folders.contains(folder))
+            #expect(context.notices.last?.contains("Loupe Shares/Trip \(day)") == true)
+            (server.files, server.folders, server.sharedElsewhere) = ([:], ["Loupe%20Shares"], [])
+        }
+    }
+
+    /// The same places are off limits as for Delete Copy.
+    @Test func nothingIsRemovedInACloudFolder() async throws {
+        try usePrivateFolder()
+        nextcloud.foldersInUse = { ([], [self.cloud.appendingPathComponent("Disk/Family")]) }
+        try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"], id: "private") }
+        #expect(server.calls("DELETE").isEmpty && names == ["Disk/Family/Trip \(day)/a.jpg"])
+        #expect(context.notices.last?.contains("Disk/Family/Trip \(day)") == true && context.notices.last?.contains("cloud folder") == true)
+    }
+
+    @Test func removingKeepsTheSlotAndCantBeCancelled() async throws {
+        server.hangs = { $0.method == "PUT" && $0.url.hasSuffix("b.jpg") || $0.method == "DELETE" }
+        nextcloud.cleanupLimit = .milliseconds(600)
+        let running = Task { try await share("Trip", ["a.jpg", "b.jpg"]) }
+        try await wait { server.calls("PUT").count == 2 }
+        nextcloud.cancelLink()
+        try await wait { server.calls("DELETE").count == 1 }
+        #expect(nextcloud.progress == LinkProgress(text: "Removing what was uploaded…", canCancel: false))
+        nextcloud.cancelLink()
+        try await shareOne()
+        #expect(context.presented.count == 1 && context.presented[0].contains("Another link"))
+        // It ends by itself, and says what may be there.
+        try await running.value
+        #expect(nextcloud.progress == nil && context.notices.last?.contains("Loupe Shares/Trip \(day)") == true)
+        #expect(context.notices.last?.contains("too long") == true && names.count == 1)
+    }
+
+    @Test func removingIsTriedAgain() async throws {
+        server.answer = { [server] in $0.method == "DELETE" && server.calls("DELETE").count < 3 ? (423, [:], "") : nil }
+        try await cancel(at: "b.jpg") { try await share("Trip", ["a.jpg", "b.jpg"]) }
+        #expect(context.notices.last == nothingLeft && server.files.isEmpty)
+    }
+
+    /// Cancelled while the folder was being made: it is finished first, so that Loupe knows it.
+    @Test func theNewFolderGoesToo() async throws {
+        let nextcloud = nextcloud, folder = tripFolder
+        server.answer = { call in
+            if call.method == "MKCOL", call.url.hasSuffix(folder) { DispatchQueue.main.sync { nextcloud.cancelLink() } }
+            return nil
+        }
+        try await share("Trip", ["a.jpg", "b.jpg"])
+        #expect(context.notices.last == nothingLeft && server.folders == ["Loupe%20Shares"] && server.files.isEmpty)
     }
 }

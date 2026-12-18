@@ -82,7 +82,7 @@ import LoupeIndex
 
     @Test func onlySomeSidebarItemsCanBeLinked() {
         let yes: [PhotoQuery.Scope] = [
-            .all, .favorites, .recentlyAdded(days: 30), .recentlyEdited(days: 30), .tag("x"), .folder("x"), .folderTree("x"),
+            .all, .favorites, .recentlyAdded(days: 30), .edited, .tag("x"), .folder("x"), .folderTree("x"),
             .mediaType(.raw), .smartAlbum(SmartAlbum(name: "x", rules: [])),
         ]
         let no: [PhotoQuery.Scope] = [.hidden, .recentlyDeleted, .duplicates, .people, .unableToUpload, .imports, .faceGroup(1)]

@@ -12,10 +12,13 @@ public struct VersionRecord: Codable, Hashable, Sendable, Identifiable {
     public var pixelHeight: Int?
     public var duration: Double?
     public var isDisplay: Bool
+    /// The file isn't on this Mac, only in the cloud (`.loupe/cloud/manifest.json` says where).
+    public var isCloudOnly: Bool
 
     public init(
         id: Int64? = nil, photoId: Int64, path: String, kind: VersionKind, size: Int64, modified: Date,
-        pixelWidth: Int? = nil, pixelHeight: Int? = nil, duration: Double? = nil, isDisplay: Bool = false
+        pixelWidth: Int? = nil, pixelHeight: Int? = nil, duration: Double? = nil, isDisplay: Bool = false,
+        isCloudOnly: Bool = false
     ) {
         self.id = id
         self.photoId = photoId
@@ -27,6 +30,7 @@ public struct VersionRecord: Codable, Hashable, Sendable, Identifiable {
         self.pixelHeight = pixelHeight
         self.duration = duration
         self.isDisplay = isDisplay
+        self.isCloudOnly = isCloudOnly
     }
 
     public func url(in root: URL) -> URL {

@@ -26,8 +26,13 @@ import LoupeMedia
     /// A photo clicked: zoom in to it.
     var onClick: (Int64) -> Void = { _ in }
     var onMagnify: (NSEvent) -> Void = { _ in }
+    /// A tile on screen got no picture.
+    var onMissingPicture: (Int64) -> Void = { _ in }
+    var downloadState: (Int64) -> CloudDownloads.State? = { _ in nil }
 
     private var tiles: [Int: CALayer] = [:]
+    /// Of the tiles whose photo is being downloaded.
+    private var bars: [Int: DownloadBarLayer] = [:]
     private var pool: [CALayer] = []
     private var labels: [Int: CALayer] = [:]
     /// Rows that start a labelled month, and the label.
@@ -66,6 +71,8 @@ import LoupeMedia
         if reload {
             for (_, tile) in tiles { recycle(tile) }
             tiles = [:]
+            for (_, bar) in bars { bar.removeFromSuperlayer() }
+            bars = [:]
             for (_, label) in labels { label.removeFromSuperlayer() }
             labels = [:]
             monthRows = Self.monthRows(photos.map(\.date), columns: columns)
@@ -115,6 +122,7 @@ import LoupeMedia
         for (index, tile) in tiles where !range.contains(index) {
             recycle(tile)
             tiles[index] = nil
+            bars.removeValue(forKey: index)?.removeFromSuperlayer()
         }
         let pixels = self.pixels
         for index in range where tiles[index] == nil {
@@ -129,11 +137,38 @@ import LoupeMedia
                 load(index, into: tile, pixels: pixels)
             }
             tiles[index] = tile
+            showDownload(index)
         }
         updateLabels(rows: firstRow...lastRow)
         CATransaction.commit()
         prefetchAhead(visible)
     }
+
+    /// The bars of the tiles that have layers, for these photos.
+    func showDownloads(_ ids: Set<Int64>) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for index in tiles.keys where photos.indices.contains(index) && ids.contains(photos[index].id) { showDownload(index) }
+        CATransaction.commit()
+    }
+
+    private func showDownload(_ index: Int) {
+        guard let state = downloadState(photos[index].id) else {
+            bars.removeValue(forKey: index)?.removeFromSuperlayer()
+            return
+        }
+        let bar = bars[index] ?? DownloadBarLayer()
+        bar.show(state)
+        bar.frame = DownloadBarLayer.frame(in: frame(of: index))
+        guard bars[index] == nil else { return }
+        layer?.addSublayer(bar)
+        bars[index] = bar
+    }
+
+    /// Or just beside the screen, with a layer.
+    func isOnScreen(_ id: Int64) -> Bool { tiles.keys.contains { photos.indices.contains($0) && photos[$0].id == id } }
+
+    var shownBars: [Int: DownloadBarLayer] { bars }
 
     private func makeTile() -> CALayer {
         let tile = CALayer()
@@ -157,9 +192,9 @@ import LoupeMedia
         Task { [weak self] in
             let image = await loader.mosaic(for: file, kind: photo.kind, rotation: photo.rotation, pixels: pixels)
             // Still the same photo in that tile (it may have scrolled away and come back as another one).
-            guard let self, let image, self.tiles[index] === tile, self.photos.indices.contains(index),
-                self.photos[index] == photo
+            guard let self, self.tiles[index] === tile, self.photos.indices.contains(index), self.photos[index] == photo
             else { return }
+            guard let image else { return onMissingPicture(photo.id) }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             tile.contents = image

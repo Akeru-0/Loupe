@@ -9,24 +9,40 @@ public struct CellInfo: Hashable, Sendable {
     public var displayKind: VersionKind
     public var rating: Int
     public var isFavorite: Bool
-    public var hasLightCraftEdits: Bool
+    /// Edited in LightCraft, or with an edited version.
+    public var isEdited: Bool
     /// The photo's extra turn on top of the display file's own orientation (`PhotoRecord.rotation`).
     public var rotation: Int?
-    /// Bottom-left labels: the photo's kinds ("RAW", "JPG", "EDIT", "LIVE") or a video's duration.
+    /// Bottom-left labels: the photo's kinds ("RAW", "JPG", "LIVE") or a video's duration.
     public var badges: [String]
+    /// Set when `displayFile` is only in the cloud: the preview to show instead. Its size is -1 when it is missing.
+    public var preview: MediaFile?
+    public var cloudState: CloudState
+    /// The connected cloud folder it is in (`PhotoRecord.connectedFolder`).
+    public var connectedFolder: String?
+
+    /// What to make the picture from: `displayFile`, or the preview, which is a still even for a video.
+    public var imageFile: MediaFile { preview ?? displayFile }
+    public var imageKind: VersionKind { preview == nil ? displayKind : .image }
+    /// For the preview of a video or Live Photo, which doesn't turn, nil.
+    public var imageRotation: Int? { preview != nil && (displayKind == .video || displayKind == .live) ? nil : rotation }
 
     public init(
         id: Int64, displayFile: MediaFile, displayKind: VersionKind, rating: Int, isFavorite: Bool,
-        hasLightCraftEdits: Bool, rotation: Int? = nil, badges: [String]
+        isEdited: Bool, rotation: Int? = nil, badges: [String], preview: MediaFile? = nil,
+        cloudState: CloudState = .none, connectedFolder: String? = nil
     ) {
         self.id = id
         self.displayFile = displayFile
         self.displayKind = displayKind
         self.rating = rating
         self.isFavorite = isFavorite
-        self.hasLightCraftEdits = hasLightCraftEdits
+        self.isEdited = isEdited
         self.rotation = rotation
         self.badges = badges
+        self.preview = preview
+        self.cloudState = cloudState
+        self.connectedFolder = connectedFolder
     }
 
     /// A video shows its duration. Otherwise the kinds, except that a lone still format (just a JPEG) shows nothing
@@ -50,7 +66,6 @@ public struct CellInfo: Hashable, Sendable {
                 }
             }
         }
-        if kinds.contains(.edit) { labels.append("EDIT") }
         return labels.count == 1 && stills == 1 ? [] : labels
     }
 
@@ -63,19 +78,20 @@ public struct CellInfo: Hashable, Sendable {
 }
 
 extension LibraryIndex {
-    /// Cell contents for `ids` in one query. Ids without a photo (or without versions) are left out.
-    public func cellInfo(ids: [Int64], root: URL) throws -> [Int64: CellInfo] {
+    /// Cell contents for `ids` in one query. Ids without a photo (or without versions) are left out. `cloudFolder`: the
+    /// upload folder's real path; `covering`: connected cloud folders, by id, whose files count as copies in the cloud.
+    public func cellInfo(ids: [Int64], root: URL, cloudFolder: String? = nil, covering: [String] = []) throws -> [Int64: CellInfo] {
         guard !ids.isEmpty else { return [:] }
-        let (photos, versions) = try dbPool.read { db in
+        let (photos, versions, states) = try dbPool.read { db in
             let list = Self.jsonList(ids)
             let photos = try GRDB.Row.fetchAll(db, sql: """
-                SELECT id, rating, isFavorite, hasLightCraftEdits, rotation FROM photo
+                SELECT id, rating, isFavorite, hasLightCraftEdits, rotation, cloudPreview, connectedFolder FROM photo
                 WHERE id IN (SELECT value FROM json_each(?))
                 """, arguments: [list])
             let versions = try VersionRecord.fetchAll(db, sql: """
                 SELECT * FROM version WHERE photoId IN (SELECT value FROM json_each(?)) ORDER BY photoId, id
                 """, arguments: [list])
-            return (photos, versions)
+            return (photos, versions, try Self.cloudStates(db, list: list, folder: cloudFolder, covering: covering))
         }
         let byPhoto = Dictionary(grouping: versions, by: \.photoId)
         var result: [Int64: CellInfo] = [:]
@@ -88,9 +104,45 @@ extension LibraryIndex {
                 displayFile: MediaFile(url: display.url(in: root), size: display.size, modified: display.modified,
                                        created: display.modified),
                 displayKind: display.kind, rating: row["rating"], isFavorite: row["isFavorite"],
-                hasLightCraftEdits: row["hasLightCraftEdits"], rotation: row["rotation"], badges: CellInfo.badges(versions: vs, display: display))
+                isEdited: row["hasLightCraftEdits"] || vs.contains { $0.kind == .edit }, rotation: row["rotation"], badges: CellInfo.badges(versions: vs, display: display),
+                preview: display.isCloudOnly ? Self.preview(row["cloudPreview"], root: root) : nil, cloudState: states[id] ?? .none,
+                connectedFolder: row["connectedFolder"])
         }
         return result
+    }
+
+    /// The file to draw for a version: its own, or the photo's preview if it is only in the cloud, which is a still even
+    /// for a video. With it the rotation to draw it with.
+    public static func picture(of version: VersionRecord, in photo: PhotoRecord, root: URL) -> (file: MediaFile, kind: VersionKind, rotation: Int?) {
+        guard version.isCloudOnly else {
+            let file = MediaFile(url: version.url(in: root), size: version.size, modified: version.modified, created: version.modified)
+            return (file, version.kind, photo.rotation)
+        }
+        let isMotion = version.kind == .video || version.kind == .live
+        return (preview(photo.cloudPreview, root: root), .image, isMotion ? nil : photo.rotation)
+    }
+
+    private static func preview(_ name: String?, root: URL) -> MediaFile {
+        let url = cloudPreviewURL(name ?? "none", root: root)
+        let stamp = FileHash.stamp(url)
+        let modified = Date(timeIntervalSince1970: stamp?.modified ?? 0)
+        return MediaFile(url: url, size: stamp?.size ?? -1, modified: modified, created: modified)
+    }
+
+    /// Where the originals of `ids` are; photos that are only here are left out.
+    public func cloudStates(ids: [Int64], folder: String?, covering: [String] = []) throws -> [Int64: CloudState] {
+        try dbPool.read { try Self.cloudStates($0, list: Self.jsonList(ids), folder: folder, covering: covering) }
+    }
+
+    private static func cloudStates(_ db: Database, list: String, folder: String?, covering: [String]) throws -> [Int64: CloudState] {
+        let rows = try GRDB.Row.fetchAll(db, sql: """
+            SELECT v.photoId, MAX(v.isCloudOnly) AS isOnly, MIN(IFNULL(\(isInCloud), 0) OR \(isCoveredByConnected)) AS isIn FROM version v \
+            LEFT JOIN upload_state u ON u.folder = ? AND u.path = v.path \
+            WHERE v.photoId IN (SELECT value FROM json_each(?)) GROUP BY v.photoId
+            """, arguments: [jsonList(covering), folder, list])
+        return rows.reduce(into: [:]) { states, row in
+            if row["isOnly"] { states[row["photoId"]] = .onlyInCloud } else if row["isIn"] { states[row["photoId"]] = .inCloud }
+        }
     }
 
     /// The photos (in `ids` order) and their versions, for running actions on a selection.
@@ -112,8 +164,12 @@ extension LibraryIndex {
     }
 
     /// One bound JSON array instead of one parameter per id (no SQLite variable limit, one statement).
-    private static func jsonList(_ ids: [Int64]) -> String {
+    static func jsonList(_ ids: [Int64]) -> String {
         "[" + ids.map(String.init).joined(separator: ",") + "]"
+    }
+
+    static func jsonList(_ strings: [String]) -> String {
+        String(decoding: (try? JSONEncoder().encode(strings)) ?? Data("[]".utf8), as: UTF8.self)
     }
 }
 

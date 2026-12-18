@@ -42,8 +42,8 @@ import LoupeTestSupport
         try #require(items.count == 5)
         #expect(items[1].isEmpty)  // plain 40x30 JPEGs: no videos, panoramas or RAW, so nothing is listed
         // Utilities are always listed; no duplicate check has run, so Duplicates has no count.
-        #expect(items[2].map(\.title) == ["People", "Recently Edited", "Duplicates", "Imports", "Hidden", "Recently Deleted"])
-        #expect(items[2].map(\.scope) == [.people, .recentlyEdited(days: 30), .duplicates, .imports, .hidden, .recentlyDeleted])
+        #expect(items[2].map(\.title) == ["People", "Edited", "Duplicates", "Imports", "Hidden", "Recently Deleted"])
+        #expect(items[2].map(\.scope) == [.people, .edited, .duplicates, .imports, .hidden, .recentlyDeleted])
         #expect(items[2].map(\.systemImage) == ["person.crop.square", "slider.horizontal.3", "square.on.square", "square.and.arrow.down", "eye.slash", "trash"])
         #expect(items[2].map(\.badge) == [nil, nil, nil, nil, nil, nil])  // nobody found yet; no failed uploads
         #expect(items[2].allSatisfy { $0.dropTarget == nil })
@@ -124,7 +124,7 @@ import LoupeTestSupport
         SidebarFeature.register(in: &registry)
         let section = try #require(registry.sidebarSections.first { $0.title == "Utilities" })
         let items = try section.items(index: index, root: lib.root, settings: settings)
-        #expect(items.map(\.scope) == [.people, .recentlyEdited(days: 7), .duplicates, .imports, .hidden, .recentlyDeleted])  // Recently Added's window
+        #expect(items.map(\.scope) == [.people, .edited, .duplicates, .imports, .hidden, .recentlyDeleted])
         #expect(items.map(\.badge) == [nil, nil, 2, nil, nil, nil])
     }
 }

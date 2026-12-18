@@ -37,7 +37,9 @@ public enum FileOperations {
                 + g.versions.map { PhotoGrouper.stemKey($0.file.url.lastPathComponent) }
                 + g.versions.filter { $0.kind == .edit }
                 .map { PhotoGrouper.stemKey($0.file.url.deletingPathExtension().lastPathComponent) })
-        let names = try FileManager.default.contentsOfDirectory(atPath: g.folder.path)
+        // The folder may be gone if all its photos are only in the cloud.
+        let isGone = g.allFiles.isEmpty && !FileManager.default.fileExists(atPath: g.folder.path)
+        let names = isGone ? [] : try FileManager.default.contentsOfDirectory(atPath: g.folder.path)
         let sidecars = names.sorted()
             .filter { $0.lowercased().hasSuffix(".xmp") }
             .filter { wanted.contains(PhotoGrouper.stemKey(String($0.dropLast(4)))) }
@@ -49,9 +51,12 @@ public enum FileOperations {
         return result
     }
 
+    /// `reserved`: names in `destination` that belong to files only in the cloud. Absent files of the group get new paths
+    /// like the others; `recordAbsent` is told (old, new) before anything is moved.
     @discardableResult
     public static func moveGroup(
-        _ group: PhotoGroup, to destination: URL, editMarkers: [String] = LibrarySettings(rootPath: "").editMarkers
+        _ group: PhotoGroup, to destination: URL, editMarkers: [String] = LibrarySettings(rootPath: "").editMarkers,
+        reserved: [String] = [], recordAbsent: ([(from: URL, to: URL)]) throws -> Void = { _ in }
     ) throws -> PhotoGroup {
         let g = try completing(group)
         let fm = FileManager.default
@@ -61,17 +66,18 @@ public enum FileOperations {
         }
         if sameDirectory(g.folder, destination) { return g }
 
-        let files = g.allFiles
+        let files = g.allFiles + g.versions.map(\.file.url).filter(g.isAbsent)
         let n = try freeStemSuffix(
-            for: files.map(\.lastPathComponent), stem: g.stem, in: destination, editMarkers: editMarkers)
+            for: files.map(\.lastPathComponent), stem: g.stem, in: destination, editMarkers: editMarkers, reserved: reserved)
         let newStem = suffixedStem(g.stem, n)
         let targets: [(from: URL, to: URL)] = try files.map { url in
             (url, destination.appendingPathComponent(try suffixedName(url.lastPathComponent, stem: g.stem, suffix: n)))
         }
 
+        if g.absent != nil { try recordAbsent(targets.filter { g.isAbsent($0.from) }) }
         var moved: [(from: URL, to: URL)] = []
         do {
-            for t in targets {
+            for t in targets where !g.isAbsent(t.from) {
                 try fm.moveItem(at: t.from, to: t.to)  // fails if the destination exists; never replaces
                 moved.append(t)
             }
@@ -96,6 +102,7 @@ public enum FileOperations {
         }
         result.sidecar = g.sidecar.flatMap { map[$0] }
         result.legacySidecars = g.legacySidecars.compactMap { map[$0] }
+        result.absent?.urls = Set((g.absent?.urls ?? []).compactMap { map[$0] })
         return result
     }
 
@@ -103,14 +110,14 @@ public enum FileOperations {
     /// taken; all or nothing. Returns the copy's stem.
     @discardableResult
     public static func duplicateGroup(
-        _ group: PhotoGroup, editMarkers: [String] = LibrarySettings(rootPath: "").editMarkers
+        _ group: PhotoGroup, editMarkers: [String] = LibrarySettings(rootPath: "").editMarkers, reserved: [String] = []
     ) throws -> String {
         let g = try completing(group)
         let fm = FileManager.default
         let copyStem = g.stem + " copy"
         let files = g.allFiles
         let names = try files.map { try replacingLeadingStem(in: $0.lastPathComponent, key: g.stemKey, with: copyStem) }
-        let n = try freeStemSuffix(for: names, stem: copyStem, in: g.folder, editMarkers: editMarkers)
+        let n = try freeStemSuffix(for: names, stem: copyStem, in: g.folder, editMarkers: editMarkers, reserved: reserved)
         let targets = try zip(files, names).map { file, name in
             (from: file, to: g.folder.appendingPathComponent(try suffixedName(name, stem: copyStem, suffix: n)))
         }
@@ -160,11 +167,13 @@ public enum FileOperations {
 
     /// The lowest `n` (0 = keep the names) such that the group's files named `names`, renamed with `suffixedName`,
     /// collide with nothing in `destination` and form exactly one new group there without changing the groups
-    /// already in it. Throws `noFreeName` after 100 tries.
+    /// already in it. `reserved` names count as if they were there. Throws `noFreeName` after 100 tries.
     public static func freeStemSuffix(
-        for names: [String], stem: String, in destination: URL, editMarkers: [String]
+        for names: [String], stem: String, in destination: URL, editMarkers: [String], reserved: [String] = []
     ) throws -> Int {
-        let listing = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        let onDisk = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        let known = Set(onDisk.map(PhotoGrouper.stemKey))
+        let listing = onDisk + reserved.filter { !known.contains(PhotoGrouper.stemKey($0)) }
         let existing = Set(listing.map(PhotoGrouper.stemKey))
         let grouper = PhotoGrouper(editMarkers: editMarkers)
         let baseline = memberSets(grouper, listing, in: destination)

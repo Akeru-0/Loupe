@@ -29,7 +29,12 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         // Right-click where there's no item (rows and headers have their own menus).
         .contextMenu { SidebarNewItems(model: model) }
-        .safeAreaInset(edge: .bottom, spacing: 0) { footer }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                UploadStatusBar(model: model)
+                footer
+            }
+        }
     }
 
 

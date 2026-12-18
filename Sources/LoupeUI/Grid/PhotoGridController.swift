@@ -25,6 +25,8 @@ import Observation
     private var shownSections: [PhotoSection] = []
     private var columns: Int
     private var infos: [Int64: CellInfo] = [:]
+    /// Photos that got a preview since the last refresh.
+    private var newPreviews: Set<Int64> = []
     private var loader: ThumbnailLoader?
     private var library: Library?
     /// Bumped when the library is replaced; results of older loads are dropped.
@@ -41,6 +43,7 @@ import Observation
     /// Where the tiny thumbnails ahead were last loaded from (`prefetchMicrosAhead`); nil: load again.
     private var lastMicroPrefetchY: CGFloat?
     private var magnification: CGFloat = 0
+    private var showsCloud = false
     /// Zoomed out past the grid's last step: the mosaic shows instead (`GridLayout.isMosaic`).
     private var isMosaic: Bool { GridLayout.isMosaic(columns) }
     private lazy var mosaicView: MosaicView = {
@@ -53,6 +56,7 @@ import Observation
     private var zoomTarget: Int64?
     private var changeObserver: (any NSObjectProtocol)?
     private var scrollObserver: (any NSObjectProtocol)?
+    private var cloudObserver: (any NSObjectProtocol)?
 
     init(model: AppModel) {
         self.model = model
@@ -64,6 +68,7 @@ import Observation
 
     deinit {
         if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
+        if let cloudObserver { NotificationCenter.default.removeObserver(cloudObserver) }
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
     }
 
@@ -85,7 +90,7 @@ import Observation
         dataSource = NSCollectionViewDiffableDataSource<String, Int64>(collectionView: collectionView) {
             [weak self] collectionView, indexPath, id in
             let item = collectionView.makeItem(withIdentifier: PhotoCell.identifier, for: indexPath) as! PhotoCell
-            item.configure(id: id, info: self?.infos[id], loader: self?.loader, smallOnly: self?.smallOnly ?? false)
+            self?.configure(item, id)
             return item
         }
         dataSource.supplementaryViewProvider = { [weak self] collectionView, kind, indexPath in
@@ -109,6 +114,21 @@ import Observation
             // Ratings, favorites, edits or versions may have changed without the sections changing.
             MainActor.assumeIsolated { self?.scheduleRefresh(full: true) }
         }
+        cloudObserver = NotificationCenter.default.addObserver(
+            forName: Library.cloudStateDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            let id = note.userInfo?["photoID"] as? Int64
+            MainActor.assumeIsolated {
+                if let id { self?.newPreviews.insert(id) }
+                self?.scheduleRefresh(full: id == nil)
+            }
+        }
+        model.connectedPreviews.isVisible = { [weak self] in self?.isOnScreen($0) ?? false }
+        mosaicView.onMissingPicture = { [weak self] id in
+            if self?.infos[id]?.connectedFolder != nil { self?.tileMissesPreview(id) }
+        }
+        model.cloudDownloads.onChange = { [weak self] in self?.showDownloads($0) }
+        mosaicView.downloadState = { [weak model] in model?.cloudDownloads.states[$0] }
         let clipView = (view as! NSScrollView).contentView
         clipView.postsBoundsChangedNotifications = true
         scrollObserver = NotificationCenter.default.addObserver(
@@ -340,15 +360,18 @@ import Observation
         repeat {
             refreshAgain = false
             let sections = model.photoSections
-            let full = reloadAll
-            reloadAll = false
+            let full = reloadAll, made = newPreviews
+            (reloadAll, newPreviews) = (false, [])
             if let library {
                 let all = sections.flatMap(\.photoIDs)
-                let ids = full ? all : all.filter { infos[$0] == nil }
+                let ids = full ? all : all.filter { infos[$0] == nil || made.contains($0) }
                 if !ids.isEmpty {
-                    let index = library.index, root = library.location.rootURL
+                    let index = library.index, root = library.location.rootURL, folder = model.uploadFolder
+                    let covering = model.coveringFolders
                     let loaded = await Task.detached(priority: .userInitiated) {
-                        Result { try index.cellInfo(ids: ids, root: root) }
+                        Result {
+                            try index.cellInfo(ids: ids, root: root, cloudFolder: folder.map { CloudUploader.recordedPath(of: $0) }, covering: covering)
+                        }
                     }.value
                     guard gen == generation else { return }
                     switch loaded {
@@ -364,6 +387,10 @@ import Observation
 
     private func merge(_ loaded: [Int64: CellInfo], requested: [Int64]) {
         var changed: Set<Int64> = []
+        if showsCloud != (model.uploadFolder != nil) {  // the badges come or go with the folder
+            showsCloud.toggle()
+            changed = Set(requested)
+        }
         for id in requested where infos[id] != loaded[id] {
             infos[id] = loaded[id]
             changed.insert(id)
@@ -406,8 +433,31 @@ import Observation
         guard !ids.isEmpty else { return }
         for case let cell as PhotoCell in collectionView.visibleItems() {
             if let id = cell.photoID, ids.contains(id) {
-                cell.configure(id: id, info: infos[id], loader: loader, smallOnly: smallOnly)
+                configure(cell, id)
             }
+        }
+    }
+
+    private func configure(_ cell: PhotoCell, _ id: Int64) {
+        cell.onMissingPreview = { [weak self] id in self?.tileMissesPreview(id) }
+        cell.configure(id: id, info: infos[id], loader: loader, smallOnly: smallOnly, showsCloud: model.uploadFolder != nil)
+        cell.showDownload(model.cloudDownloads.states[id])
+    }
+
+    private func tileMissesPreview(_ id: Int64) {
+        if let info = infos[id], info.preview != nil { model.tileMissesPreview(info) }
+    }
+
+    private func isOnScreen(_ id: Int64) -> Bool {
+        if isMosaic { return mosaicView.isOnScreen(id) }
+        return collectionView.visibleItems().contains { ($0 as? PhotoCell)?.photoID == id }
+    }
+
+    /// Only the tiles on screen whose download moved on.
+    private func showDownloads(_ ids: Set<Int64>) {
+        if isMosaic { return mosaicView.showDownloads(ids) }
+        for case let cell as PhotoCell in collectionView.visibleItems() {
+            if let id = cell.photoID, ids.contains(id) { cell.showDownload(model.cloudDownloads.states[id]) }
         }
     }
 
@@ -638,7 +688,7 @@ import Observation
             case .failure(let error): return model.present(error)
             }
             let photoIDs = selection.photos.compactMap(\.id)
-            guard !photoIDs.isEmpty else { return }
+            guard !photoIDs.isEmpty, !model.refusesConnected(selection.photos) else { return }
             let names = Dictionary(
                 selection.photos.compactMap { p in p.id.map { ($0, p.stem) } }, uniquingKeysWith: { a, _ in a })
             let files = photoIDs.reduce(0) { $0 + (selection.versions[$1]?.count ?? 0) }
@@ -648,6 +698,9 @@ import Observation
             alert.informativeText = permanently
                 ? "They're moved to the Trash and can't be recovered in Loupe."
                 : "They stay in Recently Deleted for \(LibrarySettings.recentlyDeletedDays) days, then go to the Trash."
+            if permanently, selection.photos.contains(where: { $0.cloudID != nil }) {
+                alert.informativeText += " Originals that are only in \(model.cloudName) stay there."
+            }
             alert.addButton(withTitle: permanently ? "Delete Permanently" : "Delete")
             alert.addButton(withTitle: "Cancel")
             alert.buttons[0].hasDestructiveAction = true
@@ -696,7 +749,7 @@ import Observation
         guard !ids.isEmpty, let library,
             let selection = try? library.index.actionSelection(ids: ids, root: library.location.rootURL)
         else { return [] }
-        return model.registry.actions.map { $0.entries(for: selection) }.filter { !$0.isEmpty }
+        return model.actionEntries(for: selection).filter { !$0.isEmpty }
     }
 
     func menu(for event: NSEvent) -> NSMenu? {
@@ -712,14 +765,13 @@ import Observation
         let ids = orderedSelection()
         guard !ids.isEmpty, let library else { return nil }
         let selection = try? library.index.actionSelection(ids: ids, root: library.location.rootURL)
-        let actions = selection.map { s in model.registry.actions.map { $0.entries(for: s) }.filter { !$0.isEmpty } } ?? []
+        let actions = selection.map { model.actionEntries(for: $0).filter { !$0.isEmpty } } ?? []
         let byID = Dictionary((selection?.photos ?? []).compactMap { p in p.id.map { ($0, p) } }, uniquingKeysWith: { a, _ in a })
-        let files = ids.compactMap { id -> URL? in
-            guard let selection, let versions = selection.versions[id] else { return nil }
-            return (versions.first(where: \.isDisplay) ?? versions.first)?.url(in: selection.root)
+        let shown = ids.compactMap { id in
+            selection?.versions[id].flatMap { $0.first(where: \.isDisplay) ?? $0.first }
         }
         return PhotoContextMenu.make(
-            ids: ids, photos: ids.compactMap { byID[$0] }, files: files, actions: actions, model: model,
+            ids: ids, photos: ids.compactMap { byID[$0] }, shown: shown, actions: actions, model: model,
             run: { [weak self] perform in Self.$menuPhotoID.withValue(id) { self?.run(perform) } }, trash: { [weak self] in self?.confirmTrash() })
     }
 
@@ -861,7 +913,7 @@ import Observation
             section.photoIDs.enumerated().map { i, id in
                 let info = infos[id]
                 return MosaicView.Photo(
-                    id: id, file: info?.displayFile, kind: info?.displayKind ?? .jpeg, rotation: info?.rotation,
+                    id: id, file: info?.imageFile, kind: info?.imageKind ?? .jpeg, rotation: info?.imageRotation,
                     date: section.captureDates.indices.contains(i) ? section.captureDates[i] : nil)
             }
         }
@@ -1058,7 +1110,7 @@ import Observation
         where attributes.representedElementCategory == .item {
             guard let path = attributes.indexPath, let id = dataSource.itemIdentifier(for: path), let info = infos[id]
             else { continue }
-            loader.prefetchMicro(info.displayFile, kind: info.displayKind, rotation: info.rotation, make: smallOnly)
+            loader.prefetchMicro(info.imageFile, kind: info.imageKind, rotation: info.imageRotation, make: smallOnly)
         }
     }
 
@@ -1066,8 +1118,8 @@ import Observation
         guard let loader else { return }
         for path in indexPaths {
             if let id = dataSource.itemIdentifier(for: path), let info = infos[id] {
-                loader.prefetchMicro(info.displayFile, kind: info.displayKind, rotation: info.rotation, make: smallOnly)
-                if !smallOnly { loader.prefetch(info.displayFile, kind: info.displayKind, rotation: info.rotation) }
+                loader.prefetchMicro(info.imageFile, kind: info.imageKind, rotation: info.imageRotation, make: smallOnly)
+                if !smallOnly { loader.prefetch(info.imageFile, kind: info.imageKind, rotation: info.imageRotation) }
             }
         }
     }
@@ -1076,7 +1128,7 @@ import Observation
         guard let loader else { return }
         for path in indexPaths {
             if let id = dataSource.itemIdentifier(for: path), let info = infos[id] {
-                loader.cancelPrefetch(info.displayFile, rotation: info.rotation)
+                loader.cancelPrefetch(info.imageFile, rotation: info.imageRotation)
             }
         }
     }
@@ -1088,7 +1140,9 @@ import Observation
     func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> (any NSPasteboardWriting)? {
         guard let id = dataSource.itemIdentifier(for: indexPath), let info = infos[id] else { return nil }
         let item = NSPasteboardItem()
-        item.setString(info.displayFile.url.absoluteString, forType: .fileURL)
+        // Other apps can't get a file that isn't here; within Loupe the photo can still be dragged.
+        if info.preview == nil, info.connectedFolder != nil { model.useConnected([id]) }
+        if info.preview == nil { item.setString(info.displayFile.url.absoluteString, forType: .fileURL) }
         item.setString(String(id), forType: Self.photoIDsType)
         return item
     }

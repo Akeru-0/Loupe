@@ -1,5 +1,5 @@
 /// User-facing metadata Loupe owns in an XMP sidecar.
-public struct PhotoMetadata: Equatable, Sendable {
+public struct PhotoMetadata: Hashable, Sendable {
     public var rating: Int
     public var tags: [String]
     public var albums: [String]
@@ -9,6 +9,8 @@ public struct PhotoMetadata: Equatable, Sendable {
     public var hasLightCraftEdits: Bool
     /// The sidecar's `tiff:Orientation` (1…8), or nil when it has none and the file's own orientation applies.
     public var orientation: Int?
+    /// Keep on This Mac: the original is never kept only in the cloud.
+    public var keepsLocal: Bool
 
     public init(
         rating: Int = 0,
@@ -17,7 +19,8 @@ public struct PhotoMetadata: Equatable, Sendable {
         isFavorite: Bool = false,
         isHidden: Bool = false,
         hasLightCraftEdits: Bool = false,
-        orientation: Int? = nil
+        orientation: Int? = nil,
+        keepsLocal: Bool = false
     ) {
         self.rating = rating
         self.tags = tags
@@ -26,6 +29,7 @@ public struct PhotoMetadata: Equatable, Sendable {
         self.isHidden = isHidden
         self.hasLightCraftEdits = hasLightCraftEdits
         self.orientation = orientation
+        self.keepsLocal = keepsLocal
     }
 }
 
@@ -33,6 +37,7 @@ public enum MetadataChange: Hashable, Sendable, Codable {
     case setRating(Int)
     case setFavorite(Bool)
     case setHidden(Bool)
+    case setKeepLocal(Bool)
     case addTag(String)
     case removeTag(String)
     case addToAlbum(String)

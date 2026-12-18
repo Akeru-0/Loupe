@@ -66,19 +66,22 @@ extension AppModel {
         uploadFoldersByRoot[effectiveSettings.rootPath].map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
-    var uploadStatusText: String {
-        let name = uploadFolder.map(CloudFolders.defaultName) ?? ""
-        return uploadStatus.text(cloud: name.components(separatedBy: " ▸ ")[0], speed: uploadSpeed)
-    }
+    var uploadStatusText: String { uploadStatus.text(cloud: cloudName, speed: uploadSpeed) }
 
-    /// `nil` turns the upload off (what was uploaded stays in the folder).
+    /// `nil` turns the upload off (what was uploaded stays in the folder). Refused while originals are only in the folder.
     func setUploadFolder(_ url: URL?) {
+        if uploadFolder != nil, url?.path != uploadFolder?.path, uploadFolderIsNeeded { return presentUploadFolderIsNeeded() }
+        if let url {
+            do { try checkNotConnected(url) } catch { return present(error) }
+        }
+        if url?.path != uploadFolder?.path { turnOffRemoval() }
         uploadFoldersByRoot[effectiveSettings.rootPath] = url?.path
         if let data = try? JSONEncoder().encode(uploadFoldersByRoot) {
             preferences.set(String(decoding: data, as: UTF8.self), forKey: Self.uploadFoldersKey)
         }
         cancelUpload()
         uploadStatus = .off
+        refreshCloudBadges()
         scheduleUpload()
     }
 
@@ -109,7 +112,7 @@ extension AppModel {
         }
         let uploader = CloudUploader(
             index: library.index, root: library.location.rootURL, destination: folder, provider: uploadProvider,
-            speed: uploadSpeedLimit)
+            speed: uploadSpeedLimit, covering: Set(coveringFolders))
         uploadRetry?.cancel()
         uploadRetry = nil
         uploadStatus = .running(CloudUploadProgress(done: 0, total: 0))
@@ -128,10 +131,16 @@ extension AppModel {
                         guard let self, self.library === library, case .running = self.uploadStatus else { return }
                         self.uploadStatus = .running(progress)
                         if let date = progress.lastProgress { self.uploadLastProgress = date }
+                        if Date().timeIntervalSince(self.lastBadgeRefresh) > 30 { self.refreshCloudBadges() }
                     }
                 })
             } catch { report = .failure(error) }
             guard let self, self.library === library, !Task.isCancelled else { return }
+            if case .success(let report) = report, report.paused == nil, removesOriginals {
+                uploadStatus = .finished(report, at: Date())
+                await freeSpace(in: library, uploadFolder: folder)
+                guard self.library === library, !Task.isCancelled else { return }
+            }
             uploadTask = nil
             var retries = false, staysAwake = false
             switch report {
@@ -155,6 +164,8 @@ extension AppModel {
                 uploadLastProgress = nil
             }
             refreshSidebar()  // Unable to Upload comes and goes with failures
+            refreshCloudBadges()
+            if !retries { downloadWantedOriginals(retrying: true) }  // the cloud is there
             if uploadPending {
                 uploadPending = false
                 scheduleUpload()
@@ -179,6 +190,12 @@ extension AppModel {
             guard !Task.isCancelled else { return }
             self?.scheduleUpload()
         }
+    }
+
+    /// Not `Library.didChange`, which would start the next pass.
+    private func refreshCloudBadges() {
+        lastBadgeRefresh = Date()
+        NotificationCenter.default.post(name: Library.cloudStateDidChange, object: library)
     }
 
     func cancelUpload() {

@@ -35,7 +35,7 @@ extension XMPDocument {
     }
 
     /// Applies the changes to the parsed tree, touching only `xmp:Rating`, `dc:subject`,
-    /// `lr:hierarchicalSubject` and `tiff:Orientation`. Everything else in the tree is left as it was.
+    /// `lr:hierarchicalSubject`, `tiff:Orientation` and `loupe:keepLocal`. Everything else in the tree is left as it was.
     /// `embeddedOrientation` is the image file's own orientation; `.rotate` turns from the sidecar's value, else
     /// from that, and removes `tiff:Orientation` when the result is what the file already says.
     public mutating func apply(_ changes: [MetadataChange], embeddedOrientation: Int? = nil) {
@@ -73,6 +73,7 @@ private struct Editor {
             if on { add(Keywords.favorite, dc, "subject") } else { remove({ $0 == Keywords.favorite }, dc, "subject") }
         case .setHidden(let on):
             if on { add(Keywords.hidden, dc, "subject") } else { remove({ $0 == Keywords.hidden }, dc, "subject") }
+        case .setKeepLocal(let on): setKeepLocal(on)
         case .addTag(let t): add(t, dc, "subject")
         case .removeTag(let t):
             remove({ $0 == t }, dc, "subject")
@@ -167,6 +168,23 @@ private struct Editor {
         guard !found, n > 0, let d = firstDescription() else { return }
         let el = XMLElement(name: qualifiedName(XMPNamespaces.xmp, "xmp", "Rating", in: d), uri: XMPNamespaces.xmp)
         el.stringValue = text
+        d.addChild(el)
+    }
+
+    // MARK: Keep on This Mac
+
+    private func setKeepLocal(_ on: Bool) {
+        if on, let now = try? XMPDocument(data: document.xmlData(options: [.nodePreserveAll])), now.metadata.keepsLocal { return }
+        for d in descriptions {
+            for attr in d.attributes ?? [] where attr.uri == XMPNamespaces.loupe && attr.localName == "keepLocal" {
+                if let name = attr.name { d.removeAttribute(forName: name) }
+            }
+            for case let child as XMLElement in d.children ?? []
+            where XMPDocument.isElement(child, XMPNamespaces.loupe, "keepLocal") { detach(child) }
+        }
+        guard on, let d = firstDescription() else { return }
+        let el = XMLElement(name: qualifiedName(XMPNamespaces.loupe, "loupe", "keepLocal", in: d), uri: XMPNamespaces.loupe)
+        el.stringValue = "True"
         d.addChild(el)
     }
 

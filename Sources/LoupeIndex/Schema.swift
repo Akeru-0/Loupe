@@ -97,7 +97,7 @@ enum Schema {
             try markSidecarPhotosForRescan(db)
         }
         migrator.registerMigration("v6") { db in
-            // Recently Edited: when the photo was last edited (the scanner sets it from now on).
+            // Edited: when the photo was last edited (the scanner sets it from now on).
             // Duplicates: the files with a byte-identical copy in another photo group, per duplicate set.
             try db.execute(sql: """
                 ALTER TABLE photo ADD COLUMN lastEditedAt DOUBLE;
@@ -201,6 +201,56 @@ enum Schema {
                 DROP TABLE upload_state;
                 ALTER TABLE upload_state_new RENAME TO upload_state;
                 """)
+        }
+        migrator.registerMigration("v13") { db in
+            // Originals in the cloud. A version that is only there, and what its photo is called in the cloud manifest;
+            // Keep on This Mac; whether the sidecar couldn't be read. upload_state: the SHA-256 both sides had when the copy
+            // was made or compared (NULL: never compared). cloud_only: the manifest's entries (`CloudRecords`), so a
+            // damaged one can be rebuilt, and their files for lookups.
+            try db.execute(sql: """
+                ALTER TABLE version ADD COLUMN isCloudOnly BOOLEAN NOT NULL DEFAULT 0;
+                ALTER TABLE photo ADD COLUMN keepLocal BOOLEAN NOT NULL DEFAULT 0;
+                ALTER TABLE photo ADD COLUMN metadataUnknown BOOLEAN NOT NULL DEFAULT 0;
+                ALTER TABLE photo ADD COLUMN cloudID TEXT;
+                ALTER TABLE photo ADD COLUMN cloudPreview TEXT;
+                CREATE INDEX photo_cloudID ON photo(cloudID) WHERE cloudID IS NOT NULL;
+                ALTER TABLE upload_state ADD COLUMN sha256 TEXT;
+                CREATE TABLE cloud_only (id TEXT PRIMARY KEY NOT NULL, entry TEXT NOT NULL);
+                CREATE TABLE cloud_only_file (
+                    entryId TEXT NOT NULL REFERENCES cloud_only(id) ON DELETE CASCADE,
+                    path TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    folder TEXT NOT NULL,
+                    cloudKey TEXT NOT NULL
+                );
+                CREATE INDEX cloud_only_file_entryId ON cloud_only_file(entryId);
+                CREATE INDEX cloud_only_file_path ON cloud_only_file(path);
+                CREATE INDEX cloud_only_file_cloud ON cloud_only_file(folder, cloudKey);
+                """)
+            try markSidecarPhotosForRescan(db)  // which sidecars can't be read isn't known yet
+        }
+        migrator.registerMigration("v14") { db in
+            // Connected cloud folders (`Library+ConnectedFolders`). A photo's folder, and whether the library has the
+            // same files (`isInLibrary`, then it is shown once); a version's SHA-256, known after a download. durable_entry:
+            // the copy of the files in `.loupe/connected` (`DurableRecords`).
+            try db.execute(sql: """
+                ALTER TABLE photo ADD COLUMN connectedFolder TEXT;
+                ALTER TABLE photo ADD COLUMN isInLibrary BOOLEAN NOT NULL DEFAULT 0;
+                CREATE INDEX photo_connectedFolder ON photo(connectedFolder) WHERE connectedFolder IS NOT NULL;
+                ALTER TABLE version ADD COLUMN sha256 TEXT;
+                CREATE INDEX version_size ON version(size);
+                CREATE TABLE connected_folder (
+                    id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, showsInLibrary BOOLEAN NOT NULL
+                );
+                CREATE TABLE durable_entry (
+                    store TEXT NOT NULL, id TEXT NOT NULL, entry TEXT NOT NULL, PRIMARY KEY (store, id)
+                );
+                """)
+        }
+        migrator.registerMigration("v15") { db in
+            // When a missing original was last brought back, so it isn't removed again right away.
+            try db.execute(sql: "ALTER TABLE upload_state ADD COLUMN downloadedAt DOUBLE")
         }
         return migrator
     }

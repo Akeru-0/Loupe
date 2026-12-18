@@ -138,7 +138,10 @@ public struct DuplicateIndex: Sendable {
     /// Reads the index and hashes candidates; writes only the hash cache.
     func compute(progress: @Sendable (_ done: Int, _ total: Int) -> Void = { _, _ in }) async throws -> [Row] {
         let versions = try await index.dbPool.read { db in
-            try GRDB.Row.fetchAll(db, sql: "SELECT path, photoId, size FROM version WHERE size > 0 ORDER BY path")
+            try GRDB.Row.fetchAll(db, sql: """
+                SELECT v.path, v.photoId, v.size FROM version v JOIN photo p ON p.id = v.photoId
+                WHERE v.size > 0 AND v.isCloudOnly = 0 AND p.connectedFolder IS NULL ORDER BY v.path
+                """)
                 .map { (path: $0["path"] as String, photoId: $0["photoId"] as Int64, size: $0["size"] as Int64) }
         }
         let candidates = Dictionary(grouping: versions, by: \.size).values

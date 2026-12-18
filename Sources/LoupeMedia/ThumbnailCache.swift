@@ -156,7 +156,7 @@ public actor ThumbnailCache {
         return made.flatMap { ImageLoader.turned($0, by: rotation) }
     }
 
-    private nonisolated static func videoThumbnail(_ url: URL, maxPixelSize: Int) async -> CGImage? {
+    nonisolated static func videoThumbnail(_ url: URL, maxPixelSize: Int) async -> CGImage? {
         let asset = AVURLAsset(url: url)
         do {
             let duration = try await asset.load(.duration).seconds

@@ -82,6 +82,22 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         await model.library?.stop()
     }
 
+    /// The line at the bottom of the sidebar (`UploadStatusBar`).
+    @Test func failedFilesAreOneClickAway() async throws {
+        let model = try await openModel(retry: .seconds(60))
+        let photo = lib.root.appendingPathComponent("IMG_1.jpg").path
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: photo)  // can't be read
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: photo) }
+        volume.free()
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.failed == 1 && model.sidebar.flatMap(\.items).contains { $0.scope == .unableToUpload } }
+        #expect(model.uploadSummary?.text == "1 file not uploaded")
+        let requests = model.settingsRequests
+        model.showUploadDetails()
+        #expect(model.query.scope == .unableToUpload && model.settingsRequests == requests)
+        await model.library?.stop()
+    }
+
     @Test func theSpeedLimitIsSavedForAllLibraries() throws {
         let preferences = MemoryPreferences()
         func makeModel(_ root: String) -> AppModel {

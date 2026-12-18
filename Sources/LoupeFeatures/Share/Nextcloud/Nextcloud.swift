@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import LoupeCore
+import LoupeIndex
 import Observation
 
 /// A link Loupe made, for Settings. The address lets anyone in, so it is kept like the account's key.
@@ -66,8 +67,16 @@ public struct LinkProgress: Equatable, Sendable {
     private var privateFolders: [String: PrivateFolder] = [:]
     public internal(set) var progress: LinkProgress?
     @ObservationIgnored private var linkTask: Task<Void, any Error>?
+    /// How long removing a cancelled upload may take.
+    @ObservationIgnored var cleanupLimit: Duration = .seconds(30)
     /// Folders on this Mac that the cloud upload and Share's cloud folders use. Set by the app.
     @ObservationIgnored public var foldersInUse: @MainActor () -> (backups: [URL], cloudFolders: [URL]) = { ([], []) }
+    /// Connected cloud folders on this Mac, in which nothing may be changed. Set by the app.
+    @ObservationIgnored public var connectedFolders: @MainActor () -> [URL] = { [] }
+    /// Where those of the files are that aren't on this Mac. Set by the app.
+    @ObservationIgnored public var cloudSources: @MainActor (_ files: [URL]) async throws -> [URL: CloudSource] = { _ in [:] }
+    /// Downloads a file's original unless it is on this Mac. Called before each one is read. Set by the app.
+    @ObservationIgnored public var fetchOriginal: @MainActor (_ file: URL) async throws -> Void = { _ in }
 
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored let transport: any HTTPTransport
@@ -193,7 +202,22 @@ public struct LinkProgress: Equatable, Sendable {
         guard let path = Self.serverPath(of: url.resolvingSymlinksInPath().path), NextcloudAPI.isPlainPath(path)
         else { throw NextcloudError.notInNextcloud }
         if serverPaths(foldersInUse().backups).contains(where: { Self.isInside(path, $0) }) { throw NextcloudError.inBackup(path) }
+        try checkNotConnected(path)
         return path.precomposedStringWithCanonicalMapping
+    }
+
+    func checkNotConnected(_ path: String) throws {
+        if serverPaths(connectedFolders()).contains(where: { Self.isInside(path, $0) || Self.isInside($0, path) }) {
+            throw NextcloudError.inConnectedFolder(path)
+        }
+    }
+
+    /// Whether copies for links may go into this folder, or one around it.
+    public func putsCopies(in folder: URL) -> Bool {
+        guard account != nil else { return false }
+        return serverPaths([folder]).contains { path in
+            ([sharesFolder] + [privateFolder?.path].compactMap(\.self)).contains { Self.isInside($0, path) || Self.isInside(path, $0) }
+        }
     }
 
     /// Changes the connected account's (`owner`) folders, unless that can't be kept.
@@ -221,8 +245,8 @@ public struct LinkProgress: Equatable, Sendable {
         }
         do { try await task.value } catch {
             guard task.isCancelled else { throw error }
-            let folder: String? = if case .cancelled(let folder)? = error as? NextcloudError { folder } else { nil }
-            say("Cancelled. " + NextcloudError.cancelled(folder: folder).localizedDescription, context)
+            let outcome = if case .cancelled? = error as? NextcloudError { error.localizedDescription } else { "No link was made." }
+            say("Cancelled. " + outcome, context)
         }
     }
 
@@ -246,9 +270,9 @@ public struct LinkProgress: Equatable, Sendable {
     }
 
     /// Loupe's links of the connected account, other than `link`, whose copies are, hold or are in `path`.
-    func usesCopy(at path: String, besides link: NextcloudLink) -> Bool {
+    func usesCopy(at path: String, besides link: NextcloudLink?) -> Bool {
         links.contains { other in
-            other.id != link.id && other.copy.map { Self.isInside($0.path, path) || Self.isInside(path, $0.path) } == true
+            other.id != link?.id && other.copy.map { Self.isInside($0.path, path) || Self.isInside(path, $0.path) } == true
         }
     }
 

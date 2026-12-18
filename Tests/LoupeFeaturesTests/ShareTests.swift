@@ -465,6 +465,7 @@ private let devRaw = URL(fileURLWithPath: #filePath)
     var libraryRoot: URL? { nil }
     func addCloudFolder() async {}
     func confirm(_ question: String, detail: String, button: String) async -> Bool { false }
+    func choose(_ question: String, detail: String, buttons: [String]) async -> Int? { nil }
     func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? { nil }
     func copyLink(_ text: String, notice: String) {}
     func notifyBriefly(_ message: String) {}

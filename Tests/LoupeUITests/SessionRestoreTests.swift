@@ -167,7 +167,7 @@ private final class MemoryPreferences: PreferenceStore, @unchecked Sendable {
         let second = makeModel(preferences, root: lib.root.path)
         open(second)
         try await wait { second.restoringSession == nil }
-        #expect(second.query.scope == .recentlyEdited(days: 30))
+        #expect(second.query.scope == .edited)
         #expect(second.query.sort == .edited && second.query.ascending)
         second.selectedItemID = "library"
         #expect(second.query.scope == .all && second.query.sort == .name && !second.query.ascending)

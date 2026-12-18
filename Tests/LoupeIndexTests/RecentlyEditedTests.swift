@@ -55,7 +55,7 @@ private func close(_ a: Date?, _ b: Date) -> Bool { a.map { abs($0.timeIntervalS
         #expect(close(try edited("a/Edit"), t3))
     }
 
-    @Test func recentlyEditedWindowAndSort() throws {
+    @Test func editedListsEveryEditedPhotoNewestFirst() throws {
         let index = try LibraryIndex(databaseURL: FileManager.default.temporaryDirectory
             .appendingPathComponent("loupe-edit-\(UUID().uuidString).sqlite"))
         let now = Date(timeIntervalSince1970: 100 * 86400)
@@ -71,15 +71,15 @@ private func close(_ a: Date?, _ b: Date) -> Bool { a.map { abs($0.timeIntervalS
         }
         let older = try insert("older", edited: 20, capture: 3)
         let newest = try insert("newest", edited: 1, capture: 1)
-        _ = try insert("tooOld", edited: 40, capture: 2)
+        let longAgo = try insert("longAgo", edited: 400, capture: 2)
         _ = try insert("never", edited: nil, capture: 4)
 
         var q = PhotoQuery()
-        q.select(.recentlyEdited(days: 30))
+        q.select(.edited)
         #expect(q.sort == .edited && !q.ascending)
-        #expect(try index.sections(for: q, now: now).flatMap(\.photoIDs) == [newest, older])
+        #expect(try index.sections(for: q, now: now).flatMap(\.photoIDs) == [newest, older, longAgo])
         q.ascending = true
-        #expect(try index.sections(for: q, now: now).flatMap(\.photoIDs) == [older, newest])
+        #expect(try index.sections(for: q, now: now).flatMap(\.photoIDs) == [longAgo, older, newest])
     }
 
     @Test func migrationV6FillsLastEditedAtForExistingPhotos() throws {

@@ -27,7 +27,7 @@ extension AppModel {
         topPhotoID = session.topPhotoID
         // After the item: picking one can change the sort.
         if let settings = session.viewSettings { query.viewSettings = settings }
-        if session.item == nil { query.select(query.scope) }  // not in Recently Edited any more: not its sort either
+        if session.item == nil { query.select(query.scope) }  // not in Edited any more: not its sort either
     }
 
     /// Another library was chosen in Settings: its own filters and sort.
@@ -35,7 +35,7 @@ extension AppModel {
         restoringSession = nil  // the other library's
         var query = query
         query.viewSettings = sessions[effectiveSettings.rootPath]?.viewSettings ?? PhotoQuery().viewSettings
-        query.select(query.scope)  // the item stays, so Recently Edited's sort may not fit it
+        query.select(query.scope)  // the item stays, so Edited's sort may not fit it
         self.query = query
     }
 

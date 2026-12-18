@@ -108,13 +108,13 @@ public struct FavoritesFolder: Sendable {
                     removeCopy(pair, report: &report)
                 }
                 entry.files.removeAll { !photo.files.contains($0.original) && !exists(original: $0.original) }
-                for file in photo.files where !entry.files.contains(where: { $0.original == file }) {
+                for file in photo.present where !entry.files.contains(where: { $0.original == file }) {
                     addPair(file, stem: photo.stem, to: &entry, report: &report)
                 }
                 record.entries[i] = entry
             } else {
                 var entry = Entry(photo: photo.key, stem: uniqueStem(photo.stem, record: record, copies: remaining), files: [])
-                for file in photo.files { addPair(file, stem: photo.stem, to: &entry, report: &report) }
+                for file in photo.present { addPair(file, stem: photo.stem, to: &entry, report: &report) }
                 record.entries.append(entry)
             }
         }
@@ -223,6 +223,9 @@ public struct FavoritesFolder: Sendable {
         var stem: String
         /// Root-relative paths: every version, and the sidecar when there is one.
         var files: [String]
+        /// Of these, the ones only in the cloud: they get their copy once they are here.
+        var absent: Set<String> = []
+        var present: [String] { files.filter { !absent.contains($0) } }
     }
 
     /// Favorites that aren't hidden or in Recently Deleted, with their files. Never the folder's own copies, should
@@ -234,8 +237,8 @@ public struct FavoritesFolder: Sendable {
             try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT p.id, p.folderPath, p.stem, v.path FROM photo p JOIN version v ON v.photoId = p.id
-                    WHERE p.isFavorite = 1 AND p.isHidden = 0
+                    SELECT p.id, p.folderPath, p.stem, v.path, v.isCloudOnly FROM photo p JOIN version v ON v.photoId = p.id
+                    WHERE p.isFavorite = 1 AND p.isHidden = 0 AND p.connectedFolder IS NULL
                     AND NOT (p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\')
                     AND NOT (p.folderPath = ? COLLATE NOCASE OR p.folderPath LIKE ? ESCAPE '\\')
                     ORDER BY p.captureDate, p.id, v.id
@@ -253,6 +256,7 @@ public struct FavoritesFolder: Sendable {
                 byID[id] = Favorite(key: key, stem: stem, files: [])
             }
             byID[id]!.files.append(row["path"])
+            if row["isCloudOnly"] { byID[id]!.absent.insert(row["path"]) }
         }
         return order.compactMap { id in
             guard var photo = byID[id] else { return nil }

@@ -1,7 +1,7 @@
 import Foundation
 import LoupeCore
 
-/// The copies made for links: how their folders are named, and deleting them again. This is the only place where
+/// The copies made for links: how their folders are named, and deleting them again, also when no link came of them. This is the only place where
 /// Loupe deletes anything in the cloud, so it deletes only what it recorded uploading, and keeps whatever is unclear.
 extension Nextcloud {
     /// An album's name as a folder name that every system takes: no separators, not hidden, and not too long.
@@ -36,7 +36,7 @@ extension Nextcloud {
         else { return false }
         let used = foldersInUse()
         return !([sharesFolder, Self.defaultSharesFolder] + [privateFolder?.path].compactMap(\.self)).contains { Self.isInside($0, copy.path) }
-            && !serverPaths(used.backups + used.cloudFolders).contains {
+            && !serverPaths(used.backups + used.cloudFolders + connectedFolders()).contains {
                 Self.isInside($0, copy.path) || Self.isInside(copy.path, $0)
             }
     }
@@ -120,13 +120,13 @@ extension Nextcloud {
 
     /// Deletes what may go. Returns why something was kept; nil if it is all gone. `hasOthersFiles`: only others' is left.
     private func reasonToKeep(
-        _ copy: NextcloudLink.Copy, of link: NextcloudLink, _ api: NextcloudAPI, _ hasOthersFiles: inout Bool
+        _ copy: NextcloudLink.Copy, of link: NextcloudLink?, _ api: NextcloudAPI, _ hasOthersFiles: inout Bool
     ) async throws -> String? {
         if usesCopy(at: copy.path, besides: link) { return "Another link still uses them." }
         guard let there = try await api.info(copy.path) else { return nil }
         let changed = "Something there was changed or replaced since Loupe uploaded it."
         guard there.id == copy.id, there.isFolder == copy.isFolder else { return changed }
-        if try await api.isShared(copy.path, isFolder: copy.isFolder) { return "They are also shared in Nextcloud." }
+        if try await api.isShared(copy.path, isFolder: copy.isFolder) { return "They are shared in Nextcloud; stop that there first." }
 
         guard copy.isFolder else {
             guard let file = copy.files.first, try await Self.delete(file, at: copy.path, api) else { return changed }
@@ -156,5 +156,81 @@ extension Nextcloud {
         guard there.id == file.id, there.size == file.size, !there.isFolder else { return false }
         try await api.delete(path)
         return true
+    }
+
+    // MARK: Uploads without a link
+
+    /// What one upload put on the server, so that it can be removed again if no link comes of it.
+    final class Upload {
+        /// The chosen or default folder the copies go to.
+        let parent: String
+        /// The new folder made in it, unless it is a single file.
+        var newFolder: (path: String, id: String?)?
+        var files: [NextcloudLink.Copy.File] = []
+        /// Sent, but the server didn't say what became of them.
+        var unclear: [(name: String, size: Int64)] = []
+
+        init(parent: String) { self.parent = parent }
+        var folder: String { newFolder?.path ?? parent }
+    }
+
+    /// Removes the upload's files and its folder by the rules for Delete Copy, also after a cancel. Returns what stays.
+    func remove(_ upload: Upload, _ api: NextcloudAPI) async -> Leftover? {
+        guard upload.newFolder != nil || !upload.files.isEmpty || !upload.unclear.isEmpty else { return nil }
+        progress = LinkProgress(text: "Removing what was uploaded…", canCancel: false)
+        let work = Task { try await removeWithRetries(upload, api) }  // its own task, so it isn't cancelled already
+        let limit = cleanupLimit
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            work.cancel()
+        }
+        defer { timer.cancel() }
+        do { return try await work.value.map { Leftover(folder: upload.folder, reason: $0) } } catch {
+            return Leftover(
+                folder: upload.folder, reason: work.isCancelled ? "Nextcloud took too long to answer." : error.localizedDescription)
+        }
+    }
+
+    private func removeWithRetries(_ upload: Upload, _ api: NextcloudAPI) async throws -> String? {
+        var failures = 0
+        // The server may still be finishing a file that was cut off, so look twice.
+        var looksAgain = !upload.unclear.isEmpty
+        while true {
+            do {
+                let reason = try await reasonItStays(upload, api)
+                guard looksAgain, reason != nil || upload.newFolder == nil else { return reason }
+                looksAgain = false
+                try await time.sleep(.seconds(2))
+            } catch where failures < 2 && NextcloudAPI.isTemporary(error) {
+                failures += 1
+                try await time.sleep(.seconds(3))
+            }
+        }
+    }
+
+    /// Removes what it may. Returns why something stays; nil if nothing does.
+    private func reasonItStays(_ upload: Upload, _ api: NextcloudAPI) async throws -> String? {
+        let offLimits = "Loupe deletes nothing in the cloud upload's folder or a saved cloud folder."
+        var ignored = false
+        if let folder = upload.newFolder {
+            guard let id = folder.id else { return "Nextcloud didn't say which folder it is, so Loupe can't be sure." }
+            var copy = NextcloudLink.Copy(path: folder.path, id: id, isFolder: true, files: upload.files)
+            guard mayDelete(copy) else { return offLimits }
+            // Nobody else knew this folder, so a file of that name and size in it is the one that was cut off.
+            for file in upload.unclear {
+                guard let there = try await api.info(folder.path + "/" + file.name), there.size == file.size else { continue }
+                copy.files.append(.init(name: file.name, id: there.id, size: there.size))
+            }
+            return try await reasonToKeep(copy, of: nil, api, &ignored)
+        }
+        for file in upload.files {
+            let copy = NextcloudLink.Copy(path: upload.parent + "/" + file.name, id: file.id, isFolder: false, files: [file])
+            guard mayDelete(copy) else { return offLimits }
+            if let reason = try await reasonToKeep(copy, of: nil, api, &ignored) { return reason }
+        }
+        for file in upload.unclear where try await api.info(upload.parent + "/" + file.name) != nil {
+            return "“\(file.name)” there may be from this upload, but Loupe can't be sure."
+        }
+        return nil
     }
 }

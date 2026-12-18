@@ -8,9 +8,9 @@ extension AppModel {
     /// Not what is locked, what isn't a collection of the user's, or what is there to be cleaned up.
     nonisolated static func canLink(_ scope: PhotoQuery.Scope) -> Bool {
         switch scope {
-        case .all, .favorites, .recentlyAdded, .recentlyEdited, .album, .tag, .folder, .folderTree, .unsorted, .mediaType,
+        case .all, .favorites, .recentlyAdded, .edited, .album, .tag, .folder, .folderTree, .unsorted, .mediaType,
             .smartAlbum: true
-        case .hidden, .recentlyDeleted, .duplicates, .people, .faceGroup, .unableToUpload, .imports: false
+        case .hidden, .recentlyDeleted, .duplicates, .people, .faceGroup, .unableToUpload, .imports, .connectedFolder: false
         }
     }
 
@@ -41,6 +41,7 @@ extension AppModel {
     private func setFolder(_ url: URL, _ set: (URL) throws -> Void) {
         do {
             try CloudFolderSender.checkOverlap(url, libraryRoot: URL(fileURLWithPath: effectiveSettings.rootPath, isDirectory: true))
+            try checkNotConnected(url)
             try set(url)
         } catch { present(error) }
     }

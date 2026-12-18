@@ -28,8 +28,17 @@ public struct PhotoRecord: Codable, Hashable, Sendable, Identifiable {
     /// See `Orientation.rotation(override:baseEmbedded:)`.
     public var rotation: Int?
     /// The newest of: the newest edit version's mtime, and the sidecar's mtime if it has LightCraft edits.
-    /// Nil for a photo never edited. Recently Edited lists by it.
+    /// Nil for a photo never edited. Edited lists by it.
     public var lastEditedAt: Date?
+    /// Keep on This Mac.
+    public var keepLocal: Bool
+    /// The sidecar couldn't be read, so rating, favorite, edits and the like may be wrong.
+    public var metadataUnknown: Bool
+    /// While any of its files is only in the cloud: the photo's id in the cloud manifest, and its preview's file name.
+    public var cloudID: String?
+    public var cloudPreview: String?
+    /// The connected cloud folder it is in; nil for the library's own photos.
+    public var connectedFolder: String?
 
     public init(
         id: Int64? = nil, locationId: String, folderPath: String, stem: String, stemKey: String,
@@ -37,7 +46,8 @@ public struct PhotoRecord: Codable, Hashable, Sendable, Identifiable {
         hasLightCraftEdits: Bool = false, cameraModel: String? = nil, lensModel: String? = nil,
         hasRaw: Bool = false, hasVideo: Bool = false, sidecarModified: Date? = nil,
         legacySidecarFingerprint: String? = nil, orientationOverride: Int? = nil,
-        rotation: Int? = nil, lastEditedAt: Date? = nil
+        rotation: Int? = nil, lastEditedAt: Date? = nil, keepLocal: Bool = false, metadataUnknown: Bool = false,
+        cloudID: String? = nil, cloudPreview: String? = nil, connectedFolder: String? = nil
     ) {
         self.id = id
         self.locationId = locationId
@@ -59,6 +69,11 @@ public struct PhotoRecord: Codable, Hashable, Sendable, Identifiable {
         self.orientationOverride = orientationOverride
         self.rotation = rotation
         self.lastEditedAt = lastEditedAt
+        self.keepLocal = keepLocal
+        self.metadataUnknown = metadataUnknown
+        self.cloudID = cloudID
+        self.cloudPreview = cloudPreview
+        self.connectedFolder = connectedFolder
     }
 
     public var key: String { folderPath.isEmpty ? stem : folderPath + "/" + stem }

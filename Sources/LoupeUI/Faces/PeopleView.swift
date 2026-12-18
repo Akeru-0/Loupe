@@ -112,8 +112,10 @@ private struct PersonTile: View {
         let index = library.index, root = library.location.rootURL
         let image = await Task.detached(priority: .utility) { () -> CGImage? in
             guard let photo = try? index.photo(id: group.coverPhotoID),
-                let display = try? index.versions(ofPhoto: group.coverPhotoID).first(where: \.isDisplay),
-                let full = ImageLoader.image(at: display.url(in: root), maxPixelSize: 1200, rotation: photo.rotation)
+                let display = try? index.versions(ofPhoto: group.coverPhotoID).first(where: \.isDisplay)
+            else { return nil }
+            let picture = LibraryIndex.picture(of: display, in: photo, root: root)
+            guard let full = ImageLoader.image(at: picture.file.url, maxPixelSize: 1200, rotation: picture.rotation)
             else { return nil }
             let (w, h) = (CGFloat(full.width), CGFloat(full.height))
             let box = group.coverBox

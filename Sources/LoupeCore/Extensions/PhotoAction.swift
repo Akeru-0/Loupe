@@ -51,6 +51,8 @@ public struct LinkPassword: Sendable {
     /// Asks for a folder and adds it to Share's cloud folders.
     func addCloudFolder() async
     func confirm(_ question: String, detail: String, button: String) async -> Bool
+    /// The index of the button that was clicked; the first is the default one. Nil if cancelled.
+    func choose(_ question: String, detail: String, buttons: [String]) async -> Int?
     /// Asks for a link's password, and an end date: optional, or at most `maxDays` away if given. `problem` is why the
     /// last answer wasn't accepted. Nil if cancelled.
     func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword?

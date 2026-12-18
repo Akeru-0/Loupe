@@ -80,6 +80,9 @@ private func look(_ k: Int, noise: Float = 0) -> [Float] {
             }
         }
         #expect(try FaceScanner.pendingPhotos(in: index).map(\.id) == [2])  // not 1 (unchanged), 3 (deleted), 4 (video)
+        // A file that is only in the cloud is never opened: its preview is looked at.
+        try await index.dbPool.write { try $0.execute(sql: "UPDATE version SET isCloudOnly = 1 WHERE photoId = 2; UPDATE photo SET cloudPreview = 'x.heic' WHERE id = 2") }
+        #expect(try FaceScanner.pendingPhotos(in: index).map(\.preview) == ["x.heic"])
 
         #expect(try await FaceScanner.regroup(in: index, root: FileManager.default.temporaryDirectory.appendingPathComponent("loupe-faces-root-\(UUID().uuidString)")) == 2)
         #expect(try index.faceGroups(minPhotos: 1).map(\.id).sorted() == [1, 3])

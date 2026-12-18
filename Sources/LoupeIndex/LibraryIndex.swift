@@ -72,8 +72,16 @@ public final class LibraryIndex: Sendable {
             let albums = try String.fetchAll(db, sql: "SELECT name FROM photo_album WHERE photoId = ? ORDER BY name", arguments: [id])
             return PhotoMetadata(rating: p.rating, tags: tags, albums: albums,
                                  isFavorite: p.isFavorite, isHidden: p.isHidden, hasLightCraftEdits: p.hasLightCraftEdits,
-                                 orientation: p.orientationOverride)
+                                 orientation: p.orientationOverride, keepsLocal: p.keepLocal)
         }
+    }
+
+    private func absentFiles(of photo: PhotoRecord, versions: [VersionRecord], root: URL) -> AbsentFiles? {
+        let urls = Set(versions.filter(\.isCloudOnly).map { $0.url(in: root) })
+        guard !urls.isEmpty else { return nil }
+        let entry = photo.cloudID.flatMap { try? cloudEntry(id: $0) }
+        return AbsentFiles(
+            urls: urls, metadata: entry?.metadata.value ?? PhotoMetadata(), baseOrientation: entry?.baseOrientation)
     }
 
     /// Rebuilds the on-disk group of a photo from its stored versions (no disk scan of the folder).
@@ -94,6 +102,7 @@ public final class LibraryIndex: Sendable {
             .filter { fm.fileExists(atPath: $0.path) }
         return PhotoGroup(
             folder: folder, stem: photo.stem, stemKey: photo.stemKey, versions: grouped,
-            sidecar: fm.fileExists(atPath: sidecarURL.path) ? sidecarURL : nil, legacySidecars: legacy)
+            sidecar: fm.fileExists(atPath: sidecarURL.path) ? sidecarURL : nil, legacySidecars: legacy,
+            absent: absentFiles(of: photo, versions: versions, root: root))
     }
 }

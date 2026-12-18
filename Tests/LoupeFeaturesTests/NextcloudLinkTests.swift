@@ -226,7 +226,7 @@ private final class ReadablePreferences: PreferenceStore, @unchecked Sendable {
         #expect(context.copied.isEmpty && server.shares.isEmpty && nextcloud.links.isEmpty && context.presented.isEmpty)
         #expect(context.confirms.count == 1 && context.confirms[0].contains("junk.heic"))
         #expect(context.confirms[0].hasPrefix("1 of 2 photos couldn't be uploaded. Share the rest?"))
-        #expect(context.notices.last?.contains("Loupe Shares/Photos") == true)
+        #expect(context.notices.last == "Cancelled. Nothing was left in Nextcloud." && server.files.isEmpty && server.folders.count == 1)
 
         // A full server ends it, and so does nothing arriving whole.
         try picture("b.jpg")
@@ -245,7 +245,7 @@ private final class ReadablePreferences: PreferenceStore, @unchecked Sendable {
         try await run("public", ["a.jpg"])
         #expect(context.copied.isEmpty && nextcloud.links.isEmpty)
         let message = try #require(context.presented.first)
-        #expect(message.contains("Not here, please") && message.contains("Loupe Shares"))
+        #expect(message.contains("Not here, please") && !message.contains("Loupe Shares") && server.files.isEmpty)
     }
 
     @Test func aRevokedKeyAsksToConnectAgain() async throws {

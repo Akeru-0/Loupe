@@ -18,6 +18,8 @@ public enum SidecarIO {
         for legacy in group.legacySidecars {
             if let data = try? Data(contentsOf: legacy), let doc = try? XMPDocument(data: data) { return doc.metadata }
         }
+        // Its file is only in the cloud: what it said when it was here.
+        if let absent = group.absent, group.isAbsent(group.displayVersion.file.url) { return absent.metadata }
         var embedded = EmbeddedMetadataReader.metadata(in: group.displayVersion.file.url) ?? PhotoMetadata()
         // A file's own XMP describes the file itself; only a sidecar overrides its orientation.
         embedded.orientation = nil
@@ -28,7 +30,7 @@ public enum SidecarIO {
     public static func write(_ changes: [MetadataChange], to group: PhotoGroup) throws -> PhotoMetadata {
         // Only read (never written): what the file the sidecar describes says by itself, for turning from it.
         let embedded = changes.contains { if case .rotate = $0 { true } else { false } }
-            ? EmbeddedMetadataReader.orientation(in: group.orientationBase.file.url) : nil
+            ? baseOrientation(of: group) : nil
         if let url = existingSidecar(group) {
             return try update(existing: url, changes, embeddedOrientation: embedded)
         }
@@ -39,8 +41,13 @@ public enum SidecarIO {
     /// read against the file the sidecar describes. Reads that file's orientation only when there is an override.
     public static func rotation(of group: PhotoGroup, override: Int?) -> Orientation? {
         guard override != nil else { return nil }
-        let base = EmbeddedMetadataReader.orientation(in: group.orientationBase.file.url)
-        return Orientation.rotation(override: override, baseEmbedded: base)
+        return Orientation.rotation(override: override, baseEmbedded: baseOrientation(of: group))
+    }
+
+    private static func baseOrientation(of group: PhotoGroup) -> Int? {
+        let url = group.orientationBase.file.url
+        if let absent = group.absent, group.isAbsent(url) { return absent.baseOrientation }
+        return EmbeddedMetadataReader.orientation(in: url)
     }
 
     // MARK: -
@@ -76,15 +83,7 @@ public enum SidecarIO {
         _ group: PhotoGroup, _ changes: [MetadataChange], embeddedOrientation: Int?
     ) throws -> PhotoMetadata {
         let seed = try read(group)
-        var doc = XMPDocument.empty()
-        var seeding: [MetadataChange] = []
-        if seed.rating > 0 { seeding.append(.setRating(seed.rating)) }
-        seeding += seed.tags.map { .addTag($0) }
-        seeding += seed.albums.map { .addToAlbum($0) }
-        if seed.isFavorite { seeding.append(.setFavorite(true)) }
-        if seed.isHidden { seeding.append(.setHidden(true)) }
-        doc.apply(seeding)
-        if let orientation = seed.orientation { doc.setOrientation(orientation) }  // from a legacy sidecar
+        var doc = document(seed)
         doc.apply(changes, embeddedOrientation: embeddedOrientation)
 
         var result = doc.metadata
@@ -96,5 +95,39 @@ public enum SidecarIO {
         _ = try XMPDocument(data: out)
         try out.write(to: group.sidecarURLForWriting, options: .atomic)
         return result
+    }
+
+    private static func document(_ seed: PhotoMetadata) -> XMPDocument {
+        var doc = XMPDocument.empty()
+        var seeding: [MetadataChange] = []
+        if seed.rating > 0 { seeding.append(.setRating(seed.rating)) }
+        seeding += seed.tags.map { .addTag($0) }
+        seeding += seed.albums.map { .addToAlbum($0) }
+        if seed.isFavorite { seeding.append(.setFavorite(true)) }
+        if seed.isHidden { seeding.append(.setHidden(true)) }
+        if seed.keepsLocal { seeding.append(.setKeepLocal(true)) }
+        doc.apply(seeding)
+        if let orientation = seed.orientation { doc.setOrientation(orientation) }  // from a legacy sidecar
+        return doc
+    }
+
+    // MARK: - Photos without a sidecar (connected cloud folders)
+
+    /// What a sidecar with `metadata` would say after these changes. Its orientation is an extra turn: there is no file
+    /// to read one from.
+    public static func applying(_ changes: [MetadataChange], to metadata: PhotoMetadata) -> PhotoMetadata {
+        var doc = document(metadata)
+        doc.apply(changes)
+        return doc.metadata
+    }
+
+    /// Writes a new sidecar for such a photo's copy in the library; none if there is nothing to say. Never replaces one.
+    public static func writeNew(_ metadata: PhotoMetadata, for group: PhotoGroup) throws {
+        guard metadata != PhotoMetadata() else { return }
+        var metadata = metadata
+        if let turn = Orientation.turn(metadata.orientation) {
+            metadata.orientation = turn.composed(after: .effective(override: nil, embedded: baseOrientation(of: group))).exif
+        }
+        try document(metadata).serialized().write(to: group.sidecarURLForWriting, options: .withoutOverwriting)
     }
 }

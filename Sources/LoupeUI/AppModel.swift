@@ -4,6 +4,7 @@ import LoupeCore
 import LoupeFeatures
 import LoupeImport
 import LoupeIndex
+import LoupeMedia
 import Observation
 import UniformTypeIdentifiers
 
@@ -138,6 +139,38 @@ public struct SidebarGroup: Identifiable, Sendable {
     @ObservationIgnored var uploadAwakeLimit: Duration = .seconds(2 * 60 * 60)
     /// When a file was last copied or confirmed, or the first try since began; nil once a pass has finished.
     @ObservationIgnored var uploadLastProgress: Date?
+    /// Originals only in the cloud (CloudOriginals/): the downloads, the days setting and the dry run's result.
+    @ObservationIgnored private(set) lazy var cloudDownloads = makeCloudDownloads()
+    var keepDays = KeepRule.defaultDays
+    var cloudSavings: CloudSavings?
+    var cloudOnlyCount = CloudOnlyCount()
+    /// Free up space on this Mac (CloudOriginals/CloudRemoval.swift), per library root, and why the folder can't have it.
+    var removalByRoot: [String: RemovalSetting] = [:]
+    var removalUnavailable: String?
+    var holdingStatus = HoldingStatus()
+    @ObservationIgnored var isFreeingSpace = false
+    @ObservationIgnored var hasMoreToRemove = false
+    @ObservationIgnored var lastRemoval = Date.distantPast
+    @ObservationIgnored var holdingTimer: Task<Void, Never>?
+    @ObservationIgnored var holdingInterval: Duration = .seconds(3600)
+    /// Photos for Keep Only in Cloud that wait for the backup, and ones another app may have open.
+    @ObservationIgnored var keepOnlyInCloud: Set<Int64> = []
+    @ObservationIgnored var originalsInUse: Set<Int64> = []
+    @ObservationIgnored var previewSource: any CloudPreviewSource = QuickLookPreviewSource()
+    @ObservationIgnored var previewRepair: Task<Library.PreviewRepair, Never>?
+    @ObservationIgnored var triedPreviews: Set<Int64> = []
+    /// The cloud downloads originals to make pictures of them: no more are asked for by tiles.
+    @ObservationIgnored var previewsCostDownloads = false
+    /// Connected cloud folders (Connected/): as Settings shows them, their paths per library root, and what follows them.
+    var connectedFolders: [ConnectedFolderStatus] = []
+    @ObservationIgnored var connectedPathsByRoot: [String: [String]] = [:]
+    @ObservationIgnored var connectedWatchers: [FolderWatcher] = []
+    @ObservationIgnored var connectedListing: Task<Void, Never>?
+    @ObservationIgnored private(set) lazy var connectedPreviews = makeConnectedPreviews()
+    /// Photos whose copies another app may have open (`useConnected`).
+    @ObservationIgnored var connectedInUse: Set<Int64> = []
+    /// When a running backup last made the grid look at its cloud badges again.
+    @ObservationIgnored var lastBadgeRefresh = Date.distantPast
     /// Share's cloud folders as saved, for Settings; changed with the methods at the end.
     private(set) var cloudFolders: [CloudFolder] = []
     /// The connected Nextcloud, for Share's links.
@@ -263,13 +296,21 @@ public struct SidebarGroup: Identifiable, Sendable {
         settings = Self.loadSettings(from: preferences)
         loadSidebarArrangement()
         loadUploadFolders()
+        loadRemovalSettings()
         loadUploadSpeed()
+        loadKeepDays()
+        loadConnectedPaths()
         cloudFolders = CloudFolders.all(in: preferences)
         nextcloud.foldersInUse = { [weak self] in
             let folders = (self?.uploadFoldersByRoot.values.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? [],
                            self?.cloudFolders.map { URL(fileURLWithPath: $0.path, isDirectory: true) } ?? [])
             return folders
         }
+        nextcloud.connectedFolders = { [weak self] in
+            self?.connectedPaths.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? []
+        }
+        nextcloud.cloudSources = { [weak self] in try await self?.cloudSources(of: $0) ?? [:] }
+        nextcloud.fetchOriginal = { [weak self] in try await self?.fetchOriginal($0) }
         restoreSession()
     }
 
@@ -320,6 +361,7 @@ public struct SidebarGroup: Identifiable, Sendable {
                 self?.scheduleUpload()  // new and changed files go up
                 self?.scheduleFaceScan()  // and are scanned for faces
                 self?.scheduleFavoritesSync()  // favorites changed, or their files
+                self?.downloadWantedOriginals(retrying: false)  // a new favorite may be only in the cloud
             }
         })
         observers.append(center.addObserver(forName: Library.didLog, object: nil, queue: .main) { [weak self] note in
@@ -335,6 +377,12 @@ public struct SidebarGroup: Identifiable, Sendable {
         // Favorites, rotation or versions of the targets may have changed.
         observers.append(center.addObserver(forName: Library.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reloadActionBar() }
+        })
+        observers.append(center.addObserver(forName: Library.connectedFoldersDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshSidebar()
+                Task { await self?.loadConnectedFolders() }
+            }
         })
         startCardDetection()
         Task {
@@ -379,6 +427,12 @@ public struct SidebarGroup: Identifiable, Sendable {
         oldOpen?.cancel()
         queryTask?.cancel()
         cancelUpload()
+        cloudDownloads.cancelAll()
+        (cloudSavings, triedPreviews) = (nil, [])
+        stopFollowingHolding()
+        stopFollowingConnectedFolders()
+        connectedPreviews.cancelAll()
+        (connectedFolders, connectedInUse) = ([], [])
         cancelFaceScan()
         stopFavoritesSync()
         library = nil
@@ -421,12 +475,17 @@ public struct SidebarGroup: Identifiable, Sendable {
             log("Opened \(settings.rootPath)")
             observeQuery()
             refreshSidebar()
+            await loadConnectedFolders()
+            guard gen == generation else { return }
             if let id = selectedItemID, let card = card(forItemID: id) { showImport(for: card) }
             let started = Date()
             let report = await lib.start()
             guard gen == generation else { return }
             isScanning = false
+            downloadWantedOriginals(retrying: true)
+            followConnectedFolders()
             scheduleUpload()
+            followHolding()
             scheduleFaceScan()
             watchFavoritesFolder()
             scheduleFavoritesSync()
@@ -835,14 +894,20 @@ public struct SidebarGroup: Identifiable, Sendable {
     }
 
     public func confirm(_ question: String, detail: String, button: String) async -> Bool {
+        await choose(question, detail: detail, buttons: [button]) == 0
+    }
+
+    public func choose(_ question: String, detail: String, buttons: [String]) async -> Int? {
         let alert = NSAlert()
         alert.messageText = question
         alert.informativeText = detail
-        alert.addButton(withTitle: button)
-        alert.addButton(withTitle: "Cancel")
+        for button in buttons + ["Cancel"] { alert.addButton(withTitle: button) }
         // Without a window (another app is in front by now) it is a window of its own.
-        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return alert.runModal() == .alertFirstButtonReturn }
-        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+        let answer = if let window = NSApp.keyWindow ?? NSApp.mainWindow { await alert.beginSheetModal(for: window) } else {
+            alert.runModal()
+        }
+        let index = answer.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        return buttons.indices.contains(index) ? index : nil
     }
 
     public func askLinkPassword(maxDays: Int?, problem: String?) async -> LinkPassword? {
@@ -882,10 +947,16 @@ public struct SidebarGroup: Identifiable, Sendable {
         settingsRequests += 1
     }
 
+    func showCloudSettings() {
+        settingsTab = .cloud
+        settingsRequests += 1
+    }
+
     /// Not a folder inside the library, or one containing it.
     func addCloudFolder(_ url: URL) {
         do {
             try CloudFolderSender.checkOverlap(url, libraryRoot: URL(fileURLWithPath: effectiveSettings.rootPath, isDirectory: true))
+            try checkNotConnected(url)
         } catch { return present(error) }
         CloudFolders.add(url, in: preferences)
         cloudFolders = CloudFolders.all(in: preferences)

@@ -85,7 +85,7 @@ private final class FakeCloud: CloudProvider, @unchecked Sendable {
         mostUnconfirmed.bytes = max(mostUnconfirmed.bytes, waiting.reduce(0) { $0 + (FileHash.stamp($1)?.size ?? 0) })
     }
 
-    private func isOnlineOnly(_ file: URL) -> Bool {
+    func isOnlineOnly(_ file: URL) -> Bool {
         var st = stat()
         return stat(file.path, &st) == 0 && st.st_mode & 0o777 == 0
     }
