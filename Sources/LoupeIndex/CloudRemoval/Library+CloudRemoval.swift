@@ -11,23 +11,26 @@ extension Library {
     /// lets go are removed, up to the limits.
     ///
     /// `ids`: Keep Only in Cloud. Only these, however new they are; everything else is checked all the same.
+    /// `removingOld`: without `ids`, also photos the keep rule lets go. Off, such a run only empties the holding folder.
     /// `backupFinished`: the last backup pass ended by itself, without a pause.
+    /// `keeping`: whether favorites and edited photos always stay.
     /// `inUse`: photos that are open; nil: any may be.
     ///
     /// The caller must not run a backup at the same time, and must stop calling after a `problem`.
     public func removeOriginals(
-        inCloudFolder cloudFolder: URL, days: Int, only ids: [Int64]? = nil, backupFinished: Bool,
-        provider: any CloudProvider = SystemCloudProvider(), limits: RemovalLimits = RemovalLimits(),
-        inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
+        inCloudFolder cloudFolder: URL, days: Int, keeping: KeepRule.Choices = KeepRule.Choices(), only ids: [Int64]? = nil,
+        removingOld: Bool = true, backupFinished: Bool, provider: any CloudProvider = SystemCloudProvider(),
+        limits: RemovalLimits = RemovalLimits(), inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
     ) async -> RemovalReport {
         await removeOriginals(
-            inCloudFolder: cloudFolder, days: days, only: ids, backupFinished: backupFinished, provider: provider, limits: limits,
-            now: Date(), inUse: inUse)
+            inCloudFolder: cloudFolder, days: days, keeping: keeping, only: ids, removingOld: removingOld,
+            backupFinished: backupFinished, provider: provider, limits: limits, now: Date(), inUse: inUse)
     }
 
     func removeOriginals(
-        inCloudFolder cloudFolder: URL, days: Int, only ids: [Int64]? = nil, backupFinished: Bool, provider: any CloudProvider,
-        limits: RemovalLimits = RemovalLimits(), now: Date, inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
+        inCloudFolder cloudFolder: URL, days: Int, keeping: KeepRule.Choices = KeepRule.Choices(), only ids: [Int64]? = nil,
+        removingOld: Bool = true, backupFinished: Bool, provider: any CloudProvider, limits: RemovalLimits = RemovalLimits(),
+        now: Date, inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
     ) async -> RemovalReport {
         guard !isRemovingOriginals else {
             var report = RemovalReport()
@@ -37,14 +40,14 @@ extension Library {
         isRemovingOriginals = true
         defer { isRemovingOriginals = false }
         var run = RemovalRun(
-            folder: CloudUploader.recordedPath(of: cloudFolder), days: days, ids: ids, provider: provider, limits: limits, now: now,
-            inUse: inUse)
-        await carryOut(&run, backupFinished: backupFinished)
+            folder: CloudUploader.recordedPath(of: cloudFolder), days: days, keeping: keeping, ids: ids, provider: provider,
+            limits: limits, now: now, inUse: inUse)
+        await carryOut(&run, backupFinished: backupFinished, removingOld: removingOld)
         logRemoval(run.report)
         return run.report
     }
 
-    private func carryOut(_ run: inout RemovalRun, backupFinished: Bool) async {
+    private func carryOut(_ run: inout RemovalRun, backupFinished: Bool, removingOld: Bool) async {
         if let block = removalBlock(run, backupFinished: backupFinished) { return run.report.block = block }
         _ = await serializedReporting { ((), await settleHolding()) }
         if let problem = foundRemovalProblem {
@@ -64,7 +67,7 @@ extension Library {
             return run.report.block = .tooSoon
         }
         if isAutomatic { await emptyHolding(&run, clock: clock) }
-        if run.report.problem == nil { await fillHolding(&run, clock: clock) }
+        if run.report.problem == nil, !isAutomatic || removingOld { await fillHolding(&run, clock: clock) }
     }
 
     private func removalBlock(_ run: RemovalRun, backupFinished: Bool) -> RemovalBlock? {
@@ -92,9 +95,10 @@ extension Library {
 
     private func fillHolding(_ run: inout RemovalRun, clock: HoldingClock) async {
         let index = index, root = location.rootURL
-        let (folder, days, ids, now) = (run.folder, run.days, run.ids, run.now)
+        let (folder, days, keeping, ids, now) = (run.folder, run.days, run.keeping, run.ids, run.now)
         guard let candidates = try? await Self.offActor({
-            try index.removable(folder: folder, days: days, root: root, now: now, among: ids, ignoringAge: ids != nil)
+            try index.removable(
+                folder: folder, days: days, keeping: keeping, root: root, now: now, among: ids, ignoringAge: ids != nil)
         }) else { return run.report.block = .notReady }
         if ids != nil { run.report.kept = candidates.kept }
         var photos = clock.runPhotos, bytes = clock.runBytes
@@ -296,7 +300,7 @@ extension Library {
         let root = location.rootURL
         guard !isClosing, let inUse = await run.inUse(),
             let free = try? index.removable(
-                folder: run.folder, days: run.days, root: root, now: run.now, among: batch.map(\.id), ignoringAge: run.ids != nil).free
+                folder: run.folder, days: run.days, keeping: run.keeping, root: root, now: run.now, among: batch.map(\.id), ignoringAge: run.ids != nil).free
         else {
             run.report.skipped += batch.count
             return []
@@ -307,7 +311,7 @@ extension Library {
         for one in batch {
             let folder = one.entry.folder
             if groups[folder] == nil { groups[folder] = groupsOnDisk(in: folder) }
-            let isSame = ids.contains(one.id) && isAsIndexed(one, groups[folder] ?? []) && one.files.allSatisfy {
+            let isSame = ids.contains(one.id) && isAsIndexed(one, groups[folder] ?? [], run.keeping) && one.files.allSatisfy {
                 $0.isUnchanged && Self.canBeMoved($0.url)
             }
             let isInCloud = one.entry.files.allSatisfy {
@@ -329,8 +333,8 @@ extension Library {
     }
 
     /// The photo has the files the index says, so no edit was just saved next to it, and a sidecar that says what the index
-    /// says about favorites, edits and Keep on This Mac.
-    private func isAsIndexed(_ one: Prepared, _ onDisk: [PhotoGroup]) -> Bool {
+    /// says about favorites, edits and Keep on This Mac, and doesn't make it stay (`keeping`).
+    private func isAsIndexed(_ one: Prepared, _ onDisk: [PhotoGroup], _ keeping: KeepRule.Choices) -> Bool {
         func names(_ urls: [URL]) -> Set<String> { Set(urls.map { PhotoGrouper.stemKey($0.lastPathComponent) }) }
         guard let row = try? index.photo(id: one.id), row.connectedFolder == nil, row.cloudID == nil, row.folderPath == one.entry.folder,
             let group = try? index.groupFiles(ofPhoto: one.id, root: location.rootURL),
@@ -339,8 +343,8 @@ extension Library {
             (now.sidecar == nil) == (group.sidecar == nil), let metadata = try? SidecarIO.read(group)
         else { return false }
         let changed = group.sidecar.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }
-        return LoupeIndex.Scanner.sameStamp(row.sidecarModified, changed) && !metadata.isFavorite && !metadata.keepsLocal
-            && !metadata.hasLightCraftEdits
+        return LoupeIndex.Scanner.sameStamp(row.sidecarModified, changed) && !(keeping.favorites && metadata.isFavorite)
+            && !metadata.keepsLocal && !(keeping.edited && metadata.hasLightCraftEdits)
     }
 
     /// Not locked in Finder, and in a folder that can be changed.
@@ -478,7 +482,7 @@ extension Library {
         var mustStay = finding != nil  // too large to be read
         if problem == nil, !mustStay, files.contains(where: { manifest.file($0.0, of: held.photo) != nil }) {
             // It may have become a favorite, for example, while it couldn't be brought back.
-            guard let stays = staysNow(held) else { return }
+            guard let stays = staysNow(held, run.keeping) else { return }
             mustStay = stays
         }
         if problem == nil, !mustStay {
@@ -506,12 +510,14 @@ extension Library {
     }
 
     /// Whether the photo must be on this Mac now, however old it is. Nil: not known, so nothing is done with it.
-    private func staysNow(_ held: Held) -> Bool? {
+    private func staysNow(_ held: Held, _ keeping: KeepRule.Choices) -> Bool? {
         guard let id = photoID(ofEntry: held.photo.entryID), let photo = try? index.photo(id: id), !photo.metadataUnknown,
             let group = try? index.groupFiles(ofPhoto: id, root: location.rootURL), let metadata = try? SidecarIO.read(group)
         else { return nil }
-        return photo.isFavorite || photo.keepLocal || photo.hasLightCraftEdits || metadata.isFavorite || metadata.keepsLocal
-            || metadata.hasLightCraftEdits || photo.legacySidecarFingerprint != nil || group.versions.contains { $0.kind == .edit }
+        let isFavorite = photo.isFavorite || metadata.isFavorite
+        let isEdited = photo.hasLightCraftEdits || metadata.hasLightCraftEdits || group.versions.contains { $0.kind == .edit }
+        return keeping.favorites && isFavorite || keeping.edited && isEdited || photo.keepLocal || metadata.keepsLocal
+            || photo.legacySidecarFingerprint != nil
     }
 
     private func photoID(ofEntry entryID: String) -> Int64? {
@@ -795,6 +801,7 @@ extension Library {
 private struct RemovalRun: Sendable {
     var folder: String
     var days: Int
+    var keeping: KeepRule.Choices
     var ids: [Int64]?
     var provider: any CloudProvider
     var limits: RemovalLimits

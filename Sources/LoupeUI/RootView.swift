@@ -52,6 +52,19 @@ public struct RootView: View {
         } message: { message in
             Text(message)
         }
+        .background {
+            // Its own view: two alerts on one view don't both show.
+            Color.clear.alert(
+                model.cloudAlert?.title ?? "",
+                isPresented: Binding(get: { model.cloudAlert != nil }, set: { if !$0 { model.cloudAlert = nil } }),
+                presenting: model.cloudAlert
+            ) { alert in
+                if alert.opensSettings { Button("Open Settings") { model.answerCloudAlert(openingSettings: true) } }
+                Button(alert.dismiss, role: .cancel) { model.answerCloudAlert(openingSettings: false) }
+            } message: { alert in
+                Text(alert.message)
+            }
+        }
         .sheet(isPresented: Binding(
             get: { model.tagEditorPhotoIDs != nil }, set: { if !$0 { model.tagEditorPhotoIDs = nil } }
         )) {

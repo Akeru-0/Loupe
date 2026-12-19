@@ -539,7 +539,8 @@ private final class OneFileServer: HTTPTransport, @unchecked Sendable {
         // Still there, so it can be found, but with nothing to do.
         #expect(try titles() == ["Download Original", "Keep on This Mac", "Keep Only in Cloud"])
         let downloaded = try #require(try library.index.photo(id: id))
-        #expect(model.cloudMenuItems(for: [downloaded]).map(\.isEnabled) == [false, true, true])
+        #expect(model.cloudMenuItems(for: [downloaded]).map(\.isEnabled) == [false, true, false])
+        #expect(model.cloudMenuItems(for: [downloaded]).last?.toolTip == "Turn on “Free up space on this Mac” in Settings ▸ Cloud.")
         await library.stop()
     }
 
@@ -590,6 +591,8 @@ private final class OneFileServer: HTTPTransport, @unchecked Sendable {
     @Test func theDryRunInWords() async throws {
         let model = try await openModel()
         model.setUploadFolder(cloudFolder)
+        #expect(model.cloudSavingsText == "Photos leave this Mac only when you choose Keep Only in Cloud.")
+        model.setRemovesOld(true)
         #expect(model.cloudSavingsText == "Counting…" && model.keepDays == 30)
         model.cloudSavings = CloudSavings(photos: 8120, bytes: 52_000_000_000)
         #expect(model.cloudSavingsText == "With these rules, \(8120.formatted()) photos (52 GB) could be kept only in Cloudy.")

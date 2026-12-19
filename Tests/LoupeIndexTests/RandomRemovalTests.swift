@@ -56,6 +56,8 @@ private final class RandomRun: @unchecked Sendable {
     private var originals: Set<Data> = []
     private var names = 0
     private var history: [String] = []
+    /// Keep favorites / edited photos on this Mac: on or off, and turned over now and then.
+    private var keeping = KeepRule.Choices()
 
     init(seed: UInt64, totals: Totals = Totals()) {
         (self.seed, self.totals) = (seed, totals)
@@ -79,6 +81,7 @@ private final class RandomRun: @unchecked Sendable {
     }
 
     private func go(steps: Int) async throws {
+        keeping = KeepRule.Choices(favorites: chance(50), edited: chance(50))
         e = try await RemovalEnv()
         for _ in 0..<3 { try add() }
         try await e.backUp()
@@ -249,6 +252,11 @@ private final class RandomRun: @unchecked Sendable {
             return "rename folder"
         case 25..<29:
             guard let id = try anyID() else { return "-" }
+            if chance(25) {
+                keeping = KeepRule.Choices(favorites: chance(50), edited: chance(50))
+                totals.add("settings changed")
+                return "\(keeping)"
+            }
             let change: MetadataChange = pick([.setFavorite(true), .setFavorite(false), .setKeepLocal(true), .setKeepLocal(false), .setRating(3)])!
             _ = await library.apply([change], to: [id])
             return "\(change)"
@@ -287,10 +295,11 @@ private final class RandomRun: @unchecked Sendable {
             var limits = RemovalLimits()
             limits.batch = Int.random(in: 1...4, using: &random)
             let ids = chance(20) ? [try anyID()].compactMap { $0 } : nil
-            let isLate = chance(35)
+            let isLate = chance(35), removingOld = chance(70)  // Remove older photos automatically
             if isLate { e.uptime.pass(days: 8) }
             let text = try await disturbed(isLate ? Self.deleting : chance(85) ? Self.removing : Self.returning) {
-                let report = await self.e.remove(only: ids, limits: limits)
+                let report = await self.e.remove(only: ids, keeping: self.keeping, removingOld: removingOld, limits: limits)
+                if !self.keeping.favorites || !self.keeping.edited { self.totals.add("removed with a setting off", report.files) }
                 self.totals.add("removed", report.files)
                 self.totals.add("deleted", report.deletedFiles)
                 self.totals.add("returned", report.returnedFiles)

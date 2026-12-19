@@ -231,6 +231,155 @@ import LoupeXMP
         #expect(Set(e.held().keys) == ["free.jpg"])
     }
 
+    /// With a setting off, favorites or edited photos go like any other, all their files together; nothing else changes.
+    @Test(arguments: [KeepRule.Choices(), .init(favorites: false), .init(edited: false), .init(favorites: false, edited: false)])
+    func favoritesAndEditedPhotosStayAsTheSettingsSay(_ keeping: KeepRule.Choices) async throws {
+        let e = try await RemovalEnv()
+        for name in ["favorite", "marked", "edited", "edited-edited", "lightcraft", "both", "legacy", "free"] { try e.lib.addJPEG("\(name).jpg") }
+        try e.lib.addJPEG("deleted.jpg", width: 55)
+        try e.lib.addSidecar("legacy.jpg.xmp")
+        try await e.backUp()
+        #expect(await e.library.apply([.setFavorite(true)], to: [try e.id("favorite"), try e.id("both"), try e.id("deleted")]).isEmpty)
+        #expect(await e.library.apply([.setKeepLocal(true)], to: [try e.id("marked")]).isEmpty)
+        for name in ["lightcraft", "both"] {
+            let id = try e.id(name)
+            try await e.index.dbPool.write { try $0.execute(sql: "UPDATE photo SET hasLightCraftEdits = 1 WHERE id = ?", arguments: [id]) }
+        }
+        #expect(await e.library.delete([try e.id("deleted")]).isEmpty)
+        var going: Set<String> = ["free.jpg"]
+        if !keeping.favorites { going.insert("favorite.jpg") }
+        if !keeping.edited { going.formUnion(["edited.jpg", "edited-edited.jpg", "lightcraft.jpg"]) }
+        if !keeping.favorites && !keeping.edited { going.insert("both.jpg") }
+        let savings = try e.index.cloudSavings(
+            folder: e.folder, days: 30, keeping: keeping, root: e.lib.root, now: Date().addingTimeInterval(e.day * 86400)) { _ in .distantPast }
+        #expect(savings.photos == going.count - (keeping.edited ? 0 : 1))  // edited and its version are one photo
+        await e.remove(keeping: keeping)
+        #expect(Set(e.held().keys) == going)
+        // Keep Only in Cloud: the same.
+        let rest = try e.index.allPhotos().filter { $0.cloudID == nil }.compactMap(\.id)
+        e.nextHour()
+        let report = await e.remove(only: rest, keeping: keeping)
+        #expect(report.photos == 0 && Set(e.held().keys) == going)
+        #expect(report.kept[.favorite] == (keeping.favorites ? 3 : nil))  // with the deleted one
+    }
+
+    /// Turned on again, held ones go back instead of being deleted, and those only in the cloud are wanted here again.
+    @Test func favoritesComeBackWhenTheSettingIsOnAgain() async throws {
+        let (e, data) = try await env()
+        let id = try e.id("Trip/IMG_1")
+        #expect(await e.library.apply([.setFavorite(true)], to: [id]).isEmpty)
+        let off = KeepRule.Choices(favorites: false)
+        expectKept(e, data, await e.remove())
+        e.nextHour()
+        #expect(await e.remove(keeping: off).photos == 1)
+        #expect(try e.index.cloudOnlyPhotos(wanted: off).isEmpty && e.index.cloudOnlyPhotos(wanted: KeepRule.Choices()) == [id])
+        e.uptime.pass(days: 8)
+        let report = await e.remove()
+        #expect(report.returnedFiles == 1 && report.deletedFiles == 0 && e.bytes("Trip/IMG_1.jpg") == data)
+        // Off, it is deleted after its 7 days.
+        e.nextHour()
+        #expect(await e.remove(keeping: off).photos == 1)
+        e.uptime.pass(days: 8)
+        #expect(await e.remove(keeping: off).deletedFiles == 1)
+        #expect(try e.index.cloudOnlyPhotos(wanted: KeepRule.Choices()) == [id])
+        try await e.library.downloadOriginals(of: id, provider: e.provider)
+        #expect(e.bytes("Trip/IMG_1.jpg") == data)
+    }
+
+    /// A favorite that leaves takes its copy in the Favorites folder with it, or no space would be freed; the copy comes back
+    /// with the original. A copy that differs from the cloud's stays, and nothing is ever written where the original was.
+    @Test func theFavoritesFolderFollowsAFavoriteThatLeaves() async throws {
+        let (e, data) = try await env()
+        let id = try e.id("Trip/IMG_1"), off = KeepRule.Choices(favorites: false)
+        #expect(await e.library.apply([.setFavorite(true)], to: [id]).isEmpty)
+        let favorites = FavoritesFolder(index: e.index, root: e.lib.root)
+        _ = try favorites.sync()
+        #expect(e.bytes("Favorites/IMG_1.jpg") == data)
+        #expect(await e.remove(only: [id], keeping: off).photos == 1)
+        _ = try favorites.sync()
+        #expect(!e.exists("Favorites/IMG_1.jpg") && e.exists("Favorites/IMG_1.xmp") && !e.exists("Trip/IMG_1.jpg"))
+        try await e.library.downloadOriginals(of: id, provider: e.provider)
+        _ = try favorites.sync()
+        #expect(e.bytes("Favorites/IMG_1.jpg") == data && e.bytes("Trip/IMG_1.jpg") == data)
+
+        // A copy that isn't what the cloud has (the original changed since it was made) stays; edited in the folder after the
+        // original left, it is never put where the original was.
+        let changed = try Data(contentsOf: e.lib.addJPEG("Trip/IMG_1.jpg", width: 60))
+        try await e.backUp()
+        e.nextHour()
+        #expect(await e.remove(only: [id], keeping: off).photos == 1)
+        _ = try favorites.sync()
+        #expect(e.bytes("Favorites/IMG_1.jpg") == data)
+        let edit = Data("edited in another app".utf8)
+        try edit.write(to: e.lib.url("Favorites/IMG_1.jpg"))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(10)], ofItemAtPath: e.lib.url("Favorites/IMG_1.jpg").path)
+        for _ in 0..<2 { _ = try favorites.sync() }
+        #expect(e.bytes("Favorites/IMG_1.jpg") == edit && !e.exists("Trip/IMG_1.jpg"))
+        #expect(await e.library.putAllBack().failed == 0)
+        #expect(e.bytes("Trip/IMG_1.jpg") == changed)
+    }
+
+    /// A photo whose edited version is only in the cloud, while its original is here; then a new file takes the edit's name.
+    /// The edit the cloud has must still be in the library, under a free name, and come back.
+    @Test func aNewFileInTheNameOfAnEditOnlyInTheCloud() async throws {
+        let (e, data) = try await env()
+        let edit = try Data(contentsOf: e.lib.addJPEG("Trip/IMG_1-edited.jpg", width: 50))
+        try await e.backUp()
+        let off = KeepRule.Choices(edited: false)
+        #expect(await e.remove(keeping: off).files == 2)
+        // The original is taken back by hand; the edit stays in the holding folder, and after its days is deleted.
+        let held = try #require(e.library.holding.all().first)
+        let file = try #require(held.present.first { $0.path == "Trip/IMG_1.jpg" })
+        try FileManager.default.moveItem(at: held.url(of: file), to: e.lib.url("Trip/IMG_1.jpg"))
+        _ = await e.library.initialSync()
+        e.uptime.pass(days: 8)
+        #expect(await e.remove(keeping: off).deletedFiles == 1)
+        #expect(e.bytes("Trip/IMG_1.jpg") == data && !e.exists("Trip/IMG_1-edited.jpg"))
+        // Another app saves a new edit under that name.
+        let new = try Data(contentsOf: e.lib.addJPEG("Trip/IMG_1-edited.jpg", width: 60))
+        _ = await e.library.initialSync()
+        _ = await e.library.initialSync()
+        #expect(e.bytes("Trip/IMG_1-edited.jpg") == new)
+        // The cloud's edit is a photo of its own now, under a free name.
+        #expect(try e.index.allPhotos().map(\.key).sorted() == ["Trip/IMG_1", "Trip/IMG_1 (1)-edited"])
+        for id in try e.index.cloudOnlyPhotos() { try await e.library.downloadOriginals(of: id, provider: e.provider) }
+        #expect(e.bytes("Trip/IMG_1 (1)-edited.jpg") == edit, "the edit the cloud has came back")
+        #expect(e.inLibrary().isSuperset(of: [data, new]))
+    }
+
+    @Test func editedPhotosAreWantedHereOnlyWhileTheSettingSaysSo() async throws {
+        let (e, data) = try await env()
+        let edit = try Data(contentsOf: e.lib.addJPEG("Trip/IMG_1-edited.jpg", width: 50))
+        try await e.backUp()
+        let id = try e.id("Trip/IMG_1"), off = KeepRule.Choices(edited: false)
+        #expect(await e.remove(keeping: off).files == 2)
+        #expect(e.held() == ["Trip/IMG_1.jpg": data, "Trip/IMG_1-edited.jpg": edit])
+        #expect(try e.index.cloudOnlyPhotos(wanted: off).isEmpty && e.index.cloudOnlyPhotos(wanted: KeepRule.Choices()) == [id])
+        #expect(try e.index.staysAnyway(among: [id], KeepRule.Choices()) == [id: .edited])
+        #expect(try e.index.staysAnyway(among: [id], off).isEmpty)
+        e.uptime.pass(days: 8)
+        #expect(await e.remove().returnedFiles == 2)
+        #expect(e.bytes("Trip/IMG_1.jpg") == data && e.bytes("Trip/IMG_1-edited.jpg") == edit)
+    }
+
+    /// Remove older photos automatically off: only chosen photos go, and the holding folder is still emptied.
+    @Test func withoutRemovingOldPhotosOnlyChosenOnesGo() async throws {
+        let (e, data) = try await env()
+        let other = try Data(contentsOf: e.lib.addJPEG("Trip/IMG_2.jpg", width: 50))
+        try await e.backUp()
+        let report = await e.remove(removingOld: false)
+        #expect(report.photos == 0 && report.block == nil && report.problem == nil && e.held().isEmpty)
+        #expect(await e.remove(only: [try e.id("Trip/IMG_2")], removingOld: false).photos == 1)
+        #expect(e.held() == ["Trip/IMG_2.jpg": other] && e.bytes("Trip/IMG_1.jpg") == data)
+        e.uptime.pass(days: 8)
+        #expect(await e.remove(removingOld: false).deletedFiles == 1)
+        #expect(e.held().isEmpty && e.bytes("Trip/IMG_1.jpg") == data)
+        // On, the old one goes too.
+        e.nextHour()
+        #expect(await e.remove(removingOld: true).photos == 1)
+        #expect(e.held() == ["Trip/IMG_1.jpg": data])
+    }
+
     @Test func takenOrAddedRecently() async throws {
         let (e, data) = try await env()
         e.day = 29

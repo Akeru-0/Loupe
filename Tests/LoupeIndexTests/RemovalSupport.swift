@@ -152,12 +152,12 @@ final class RemovalEnv {
 
     @discardableResult
     func remove(
-        only ids: [Int64]? = nil, days: Int = 30, finished: Bool = true, limits: RemovalLimits = RemovalLimits(),
-        inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
+        only ids: [Int64]? = nil, days: Int = 30, keeping: KeepRule.Choices = KeepRule.Choices(), removingOld: Bool = true,
+        finished: Bool = true, limits: RemovalLimits = RemovalLimits(), inUse: @escaping @Sendable () async -> Set<Int64>? = { [] }
     ) async -> RemovalReport {
         await library.removeOriginals(
-            inCloudFolder: cloud.root, days: days, only: ids, backupFinished: finished, provider: provider, limits: limits,
-            now: Date().addingTimeInterval(day * 86400), inUse: inUse)
+            inCloudFolder: cloud.root, days: days, keeping: keeping, only: ids, removingOld: removingOld, backupFinished: finished,
+            provider: provider, limits: limits, now: Date().addingTimeInterval(day * 86400), inUse: inUse)
     }
 
     /// An hour later, so that the next run may start.

@@ -48,10 +48,12 @@ extension AppModel {
         cloudDownloads.download(ids)
     }
 
-    /// The photos that must be here but aren't: favorites, and those marked Keep on This Mac.
-    /// `retrying`: also the ones that failed before.
+    /// The photos that must be here but aren't: those marked Keep on This Mac, and favorites and edited photos while the
+    /// settings keep them. `retrying`: also the ones that failed before.
     func downloadWantedOriginals(retrying: Bool) {
-        guard let ids = try? library?.index.cloudOnlyPhotos(wanted: true), !ids.isEmpty else { return }
+        // While Free up space is off, its settings are hidden, so they don't count.
+        let wanted = removesOriginals ? keeping : KeepRule.Choices()
+        guard let ids = try? library?.index.cloudOnlyPhotos(wanted: wanted), !ids.isEmpty else { return }
         cloudDownloads.download(ids.filter { retrying || cloudDownloads.errors[$0] == nil })
     }
 
@@ -165,7 +167,15 @@ extension AppModel {
             guard let self else { return }
             Task { await self.switchToCloudOnly(here) }
         }
-        if here.isEmpty {
+        // Only own photos, and none can go: Free up space is off, or they stay anyway, such as favorites. A connected
+        // folder's copy can always go.
+        let ownHere = here.filter { $0.connectedFolder == nil }.compactMap(\.id)
+        let staying = removesOriginals ? stayingAnyway(ownHere) : [:]
+        if !ownHere.isEmpty, ownHere.count == here.count, !removesOriginals || staying.count == ownHere.count {
+            cloudOnly.isEnabled = false
+            cloudOnly.toolTip = removesOriginals ? Self.stayTip(Array(staying.values), keeping)
+                : "Turn on “Free up space on this Mac” in Settings ▸ Cloud."
+        } else if here.isEmpty {
             cloudOnly.isEnabled = false
             if inLibrary.values.contains(true) {
                 cloudOnly.toolTip = "Your library has its own copy. Choose this for the photo in the library, or delete it there."
@@ -188,8 +198,8 @@ extension AppModel {
         let connected = photos.filter { $0.connectedFolder != nil }.compactMap(\.id)
         let own = photos.filter { $0.connectedFolder == nil }.compactMap(\.id)
         let canRemove = removesOriginals
-        let changing = Set(connected + (canRemove ? own : []))
-        let marked = photos.filter(\.keepLocal).compactMap(\.id).filter(changing.contains)
+        // Own photos are unmarked only if they are chosen (`keepOnlyInCloud(choosing:)`).
+        let marked = photos.filter(\.keepLocal).compactMap(\.id).filter(Set(connected).contains)
         if let error = await library.apply([.setKeepLocal(false)], to: marked).values.first { return present(error) }
         if !connected.isEmpty {
             let removed = await library.removeConnectedCopies(of: connected, inUse: connectedCopiesInUse)
@@ -199,9 +209,12 @@ extension AppModel {
                 : "\(left == 1 ? "1 copy stays" : "\(left.formatted()) copies stay") on this Mac for now: open, used by another app, or changed.")
         }
         guard !own.isEmpty else { return }
-        if canRemove { return keepOnlyInCloud(own) }
-        notifyBriefly("To keep your own photos only in \(cloudName), turn on “Free up space on this Mac” first.")
-        showCloudSettings()
+        if canRemove { return await keepOnlyInCloud(choosing: own) }
+        cloudAlert = CloudAlert(
+            title: "Free up space on this Mac is off",
+            message: "Your own photos leave this Mac only when it is on. Turn it on in Settings ▸ Cloud once the cloud's disk is "
+                + "backed up.",
+            opensSettings: true, dismiss: "Cancel")
     }
 
     /// The missing originals of marked photos follow with `downloadWantedOriginals`.
@@ -248,11 +261,11 @@ extension AppModel {
     /// The dry run: counts again, off the main thread.
     func refreshCloudSavings() async {
         guard let library, let folder = uploadFolder else { return cloudSavings = nil }
-        let days = keepDays
+        let (days, keeping) = (keepDays, keeping)
         let counted = await Task.detached(priority: .userInitiated) { () -> (CloudSavings, CloudOnlyCount)? in
             let index = library.index
             guard let savings = try? index.cloudSavings(
-                folder: CloudUploader.recordedPath(of: folder), days: days, root: library.location.rootURL),
+                folder: CloudUploader.recordedPath(of: folder), days: days, keeping: keeping, root: library.location.rootURL),
                 let count = try? index.cloudOnlyCount()
             else { return nil }
             return (savings, count)
@@ -262,11 +275,22 @@ extension AppModel {
     }
 
     var cloudSavingsText: String {
+        guard removesOld else { return "Photos leave this Mac only when you choose Keep Only in Cloud." }
         guard let savings = cloudSavings else { return "Counting…" }
         guard savings.photos > 0 else { return "With these rules, no photos could be kept only in \(cloudName) yet." }
         let size = ByteCountFormatter.string(fromByteCount: savings.bytes, countStyle: .file)
         let photos = savings.photos == 1 ? "1 photo" : "\(savings.photos.formatted()) photos"
         return "With these rules, \(photos) (\(size)) could be kept only in \(cloudName)."
+    }
+
+    /// Settings ▸ Cloud: what stays, as the settings say.
+    var stayCaption: String {
+        let kept = (keeping.favorites ? "favorites, " : "") + (keeping.edited ? "edited, " : "")
+        guard removesOld else {
+            return "Chosen photos still stay if they are \(kept)open, in Recently Deleted, or not confirmed by \(cloudName)."
+        }
+        return "Photos stay on this Mac if they are \(kept)marked Keep on This Mac, taken or added in this time, in Recently "
+            + "Deleted, or not confirmed by \(cloudName). Keep Only in Cloud ignores the time."
     }
 
     /// The upload folder holds originals that are nowhere else: it can't be changed or turned off before they are here.

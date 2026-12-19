@@ -653,14 +653,15 @@ Loupe can show a photo whose original is only in the upload folder. It removes o
   shows the download, here and in the grid; it only moves to and fro if the cloud doesn't say how far it is.
 - **Editing, sharing, sending to folders, scripts and Duplicate** download the original first;
   [Nextcloud links](#nextcloud-links) often needn't. Making the photo a favorite
-  downloads it in the background. Dragging it to another app works once it is downloaded.
+  downloads it in the background, while **Keep favorites on this Mac** is on. Dragging it to another app works once it is
+  downloaded.
 - **If the cloud can't be reached,** the preview stays and the viewer says so. If it lost or changed one file of a photo,
   such as the RAW, the others are still downloaded.
 - **Keep on This Mac** (right-click) marks photos whose originals must always be here. The mark is saved in the sidecar.
   **Download Original** is greyed out when the original is here already.
-- **Settings ▸ Cloud** says how many photos could be kept only in the cloud. Favorites, edited photos, marked ones, ones in
-  Recently Deleted, ones taken or added in the last 30 days (you choose) and ones the cloud hasn't confirmed always stay.
-  **Download All Originals** brings everything back.
+- **Settings ▸ Cloud** says how many photos could be kept only in the cloud, while Remove older photos automatically is on.
+  Favorites and edited photos (unless you turn that off), marked ones, ones in Recently Deleted, ones taken or added in the last 30 days (you choose) and ones the cloud
+  hasn't confirmed always stay. **Download All Originals** brings everything back.
 - **Moving such a photo** in Loupe, or renaming its folder, moves its original in the upload folder too. If that can't be
   done, it stays where it is, and Loupe still finds it there.
 - **Deleting such a photo permanently** leaves its original in the cloud.
@@ -671,10 +672,20 @@ Loupe can show a photo whose original is only in the upload folder. It removes o
 
 **Settings ▸ Cloud ▸ Free up space on this Mac** removes originals once the cloud safely has them. It is off until you turn it
 on, for each library. The cloud then holds the only copy, so Loupe asks you to confirm that the cloud's disk is backed up.
+Below it, while it is on, each library has:
 
-- **What stays:** favorites, edited photos, photos marked Keep on This Mac, photos in Recently Deleted, photos taken or added
-  in the last 30 days (you choose), and photos from connected folders. A downloaded original stays for 30 days. If anything
-  about a photo isn't known, it stays.
+- **Remove older photos automatically** (off): photos older than **Keep on this Mac for** (30 days, you choose) go by
+  themselves. While it is off, only photos you choose with **Keep Only in Cloud** leave, and the time setting is greyed out.
+- **Keep favorites on this Mac** and **Keep edited photos on this Mac** (both on): favorites, and photos with LightCraft edits
+  or an edited version such as `IMG_1-edited.jpg`, always stay. Turn one off and such photos go like any other, by Keep Only
+  in Cloud and by the automatic rule, all their files together; the sidecar stays. A photo that is both stays if either
+  setting is on. Turned on again, Loupe brings those originals back. While Free up space is off, both count as on.
+  A favorite that leaves takes its copy in the [Favorites folder](#favorites-folder) along, and the copy comes back with
+  the original; a copy that differs from the cloud's stays, and is never copied to where the original was.
+
+- **What stays:** favorites and edited photos (as set above), photos marked Keep on This Mac, photos in Recently Deleted,
+  photos taken or added in the chosen time, and photos from connected folders. A downloaded original stays for 30 days. If
+  anything about a photo isn't known, it stays. A photo with another app's sidecar per file (`IMG_1.CR2.xmp`) always stays.
 - **What is checked:** the cloud confirmed the upload, its copy is unchanged, and the file here has the same content as when it
   was backed up. A copy Loupe only found in the cloud is read through once, up to 1 GB an hour.
 - **7 days in a holding folder:** removed originals go to `.loupe/cloud/removed` in your library. Opening the photo or
@@ -683,7 +694,12 @@ on, for each library. The cloud then holds the only copy, so Loupe asks you to c
   counts.
 - **Put All Back** in Settings returns everything that waits. It also works by hand: `README.txt` in the folder says how.
 - **Keep Only in Cloud** (right-click) does the same for the photos you choose, however new they are, and takes back Keep on
-  This Mac. While the setting is off, it only opens Settings. A check mark shows that a photo is only in the cloud.
+  This Mac for them. It is greyed out when none of the chosen photos could go, and its tooltip says what to change in
+  Settings ▸ Cloud, such as turning on Free up space on this Mac or turning off Keep favorites on this Mac. A connected
+  folder's copy can always go. For a mixed choice, the notice says how many stay and why (favorites, edited, another app's
+  sidecar, in Recently Deleted), and that the rest leave once the backup has finished, or after the one running now. If
+  none can go after all, a dialog says why. The photos stay chosen, also after a restart, until they have left: one that
+  is open, or isn't confirmed yet, is tried again after each backup (at least hourly). A check mark shows that a photo is only in the cloud.
 - **When it runs:** after each finished backup, at most 200 photos or 5 GB an hour. Photos that are open, or that you sent to
   another app since Loupe started, stay for now.
 - **It turns itself off** if a check finds something wrong, and Settings says why. While it is off, nothing is removed or

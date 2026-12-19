@@ -135,18 +135,33 @@ extension Library {
         guard let group = PhotoGrouper(editMarkers: settings.editMarkers).group(files, sidecars: [], in: folder).first
         else { return }
         let names = entry.files.map { ($0.path as NSString).lastPathComponent }
-        let n = try FileOperations.freeStemSuffix(
-            for: names, stem: group.stem, in: folder, editMarkers: settings.editMarkers,
-            reserved: cloud.names(inFolder: entry.folder))
+        // Only edited versions (`IMG_1-edited.jpg`, whose original is here): any name that keeps "IMG_1-edited" would join
+        // IMG_1 again, so the original's stem gets the number instead (`IMG_1 (2)-edited.jpg`).
+        var stems = [group.stem]
+        for marker in settings.editMarkers {
+            if let range = group.stem.range(of: marker, options: [.caseInsensitive, .backwards]), range.lowerBound > group.stem.startIndex {
+                stems.append(String(group.stem[..<range.lowerBound]))
+            }
+        }
+        var found: (n: Int, stem: String)?
+        var failure: (any Error)?
+        for stem in stems where found == nil {
+            do {
+                found = (try FileOperations.freeStemSuffix(
+                    for: names, stem: stem, in: folder, editMarkers: settings.editMarkers,
+                    reserved: cloud.names(inFolder: entry.folder)), stem)
+            } catch { failure = failure ?? error }
+        }
+        guard let (n, stem) = found else { throw failure ?? FileOperationError.noFreeName(group.stem, destination: folder) }
         let parent = (entry.files[0].path as NSString).deletingLastPathComponent
         let moves = try zip(entry.files, names).map { file, name in
-            let new = try FileOperations.suffixedName(name, stem: group.stem, suffix: n)
+            let new = try FileOperations.suffixedName(name, stem: stem, suffix: n)
             return (from: file.path, to: parent.isEmpty ? new : parent + "/" + new)
         }
         let sidecar = group.sidecarURLForWriting
         if FileManager.default.fileExists(atPath: sidecar.path) {
             try FileManager.default.copyItem(
-                at: sidecar, to: folder.appendingPathComponent(FileOperations.suffixedStem(group.stem, n) + ".xmp"))
+                at: sidecar, to: folder.appendingPathComponent(FileOperations.suffixedStem(stem, n) + ".xmp"))
         }
         // The file that took the name may be uploaded under it already, so the upload records stay.
         var moved = entry

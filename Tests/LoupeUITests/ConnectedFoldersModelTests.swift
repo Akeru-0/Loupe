@@ -300,6 +300,10 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         func isHere(_ id: Int64) -> Bool { (try? library.index.versions(ofPhoto: id).allSatisfy { !$0.isCloudOnly }) == true }
         model.downloadOriginals([ids[0]])
         try await wait { isHere(ids[0]) && !model.cloudDownloads.isActive(ids[0]) }
+        // Free up space on this Mac is off, but a connected folder's copy can go.
+        #expect(!model.removesOriginals)
+        let item = try #require(model.cloudMenuItems(for: try photos(library, [ids[0]])).first { $0.title == "Keep Only in Cloud" })
+        #expect(item.isEnabled && item.toolTip == nil)
         // Unless the photo is open.
         model.viewerPhotoID = ids[0]
         await model.switchToCloudOnly(try photos(library, [ids[0]]))

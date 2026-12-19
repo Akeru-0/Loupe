@@ -17,17 +17,20 @@ public struct CloudSavings: Equatable, Sendable {
 extension LibraryIndex {
     /// Counts the photos whose originals the keep rule would let go (`KeepRule`), as they are on disk now. `folder`: the
     /// upload folder's real path. Photos already only in the cloud don't count. Blocking: call off the main thread.
-    public func cloudSavings(folder: String, days: Int, root: URL, now: Date = Date()) throws -> CloudSavings {
-        try cloudSavings(folder: folder, days: days, root: root, now: now) {
+    public func cloudSavings(
+        folder: String, days: Int, keeping: KeepRule.Choices = KeepRule.Choices(), root: URL, now: Date = Date()
+    ) throws -> CloudSavings {
+        try cloudSavings(folder: folder, days: days, keeping: keeping, root: root, now: now) {
             try? $0.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate
         }
     }
 
     /// `addedToFolder`: when a file came into its folder. An old photo copied into the library keeps its old creation date.
     func cloudSavings(
-        folder: String, days: Int, root: URL, now: Date, addedToFolder: (URL) -> Date?
+        folder: String, days: Int, keeping: KeepRule.Choices = KeepRule.Choices(), root: URL, now: Date,
+        addedToFolder: (URL) -> Date?
     ) throws -> CloudSavings {
-        try removable(folder: folder, days: days, root: root, now: now, addedToFolder: addedToFolder).free
+        try removable(folder: folder, days: days, keeping: keeping, root: root, now: now, addedToFolder: addedToFolder).free
             .reduce(into: CloudSavings()) {
                 $0.photos += 1
                 $0.bytes += $1.bytes
@@ -35,9 +38,10 @@ extension LibraryIndex {
     }
 
     /// The photos the keep rule lets go, the oldest first, and how many it keeps for which reason. `ids`: only of these.
-    /// `ignoringAge`: how old they are doesn't matter (Keep Only in Cloud).
+    /// `ignoringAge`: how old they are doesn't matter (Keep Only in Cloud). `keeping`: whether favorites and edited photos
+    /// always stay.
     func removable(
-        folder: String, days: Int, root: URL, now: Date, among ids: [Int64]? = nil, ignoringAge: Bool = false,
+        folder: String, days: Int, keeping: KeepRule.Choices = KeepRule.Choices(), root: URL, now: Date, among ids: [Int64]? = nil, ignoringAge: Bool = false,
         addedToFolder: (URL) -> Date? = { try? $0.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate }
     ) throws -> (free: [(id: Int64, bytes: Int64)], kept: [KeepReason: Int]) {
         var free: [(id: Int64, bytes: Int64)] = []
@@ -66,12 +70,15 @@ extension LibraryIndex {
             guard let files = photo.id.flatMap({ versions[$0] }) else { continue }
             // A sidecar that can't be read, or isn't yet.
             let isKnown = !photo.metadataUnknown && photo.legacySidecarFingerprint != Schema.rescanMarker
+            // A sidecar per file (IMG_1.CR2.xmp) is another editor's.
+            if isKnown, photo.legacySidecarFingerprint != nil {
+                kept[.otherApp, default: 0] += 1
+                continue
+            }
+            let isEdited = photo.hasLightCraftEdits || files.contains { $0["kind"] == VersionKind.edit.rawValue }
             var facts = KeepRule.Facts(
-                isFavorite: isKnown ? photo.isFavorite : nil,
-                // A sidecar per file (IMG_1.CR2.xmp) is another editor's.
-                isEdited: isKnown
-                    ? photo.hasLightCraftEdits || photo.legacySidecarFingerprint != nil || files.contains { $0["kind"] == VersionKind.edit.rawValue }
-                    : nil,
+                isFavorite: isKnown ? keeping.favorites && photo.isFavorite : nil,
+                isEdited: isKnown ? keeping.edited && isEdited : nil,
                 takenAt: photo.captureDate,
                 addedAt: max(photo.addedDate, (row["importedAt"] as Double?).map(Date.init(timeIntervalSince1970:)) ?? .distantPast),
                 keepsLocal: isKnown ? photo.keepLocal : nil, isDeleted: Library.isDeleted(photo),
@@ -125,16 +132,69 @@ extension LibraryIndex {
         }
     }
 
-    /// The photos with originals that aren't on this Mac; `wanted`: only those that should be, as favorites or marked
-    /// Keep on This Mac. None from connected folders.
-    public func cloudOnlyPhotos(wanted: Bool = false) throws -> [Int64] {
-        try dbPool.read { db in
+    /// The photos with originals that aren't on this Mac; `wanted`: only those that should be: marked Keep on This Mac,
+    /// and favorites and edited photos as the choices keep them. None from connected folders.
+    public func cloudOnlyPhotos(wanted: KeepRule.Choices? = nil) throws -> [Int64] {
+        var kept = ["keepLocal = 1"]
+        if wanted?.favorites == true { kept.append("isFavorite = 1") }
+        if wanted?.edited == true { kept.append("hasLightCraftEdits = 1 OR \(Self.hasEditVersion)") }
+        return try dbPool.read { db in
             try Int64.fetchAll(
                 db, sql: "SELECT id FROM photo WHERE cloudID IS NOT NULL AND connectedFolder IS NULL"
-                    + (wanted ? " AND (keepLocal = 1 OR isFavorite = 1)" : "")
+                    + (wanted == nil ? "" : " AND (\(kept.joined(separator: " OR ")))")
                     + " ORDER BY captureDate DESC")
         }
     }
+
+    /// Of `ids`, the photos that stay on this Mac however old they are, as far as the index says, and the first reason:
+    /// `.favorite` and `.edited` (as the choices say), `.otherApp`, `.recentlyDeleted`, `.markedKeep`. One query.
+    public func staysAnyway(among ids: [Int64], _ keeping: KeepRule.Choices) throws -> [Int64: KeepReason] {
+        guard !ids.isEmpty else { return [:] }
+        let deleted = LibrarySettings.recentlyDeletedFolderName
+        let rows = try dbPool.read { db in
+            try GRDB.Row.fetchAll(
+                db, sql: """
+                    SELECT id, isFavorite, hasLightCraftEdits OR \(Self.hasEditVersion) AS isEdited, keepLocal, \
+                    legacySidecarFingerprint IS NOT NULL AND legacySidecarFingerprint != ? AS hasOtherSidecar, \
+                    folderPath = ? OR folderPath LIKE ? ESCAPE '\\' AS isDeleted \
+                    FROM photo WHERE id IN (SELECT value FROM json_each(?))
+                    """, arguments: [Schema.rescanMarker, deleted, Self.escapeLike(deleted) + "/%", Self.jsonList(ids)])
+        }
+        var kept: [Int64: KeepReason] = [:]
+        for row in rows {
+            let reason: KeepReason? =
+                keeping.favorites && row["isFavorite"] ? .favorite
+                : keeping.edited && row["isEdited"] ? .edited
+                : row["hasOtherSidecar"] ? .otherApp
+                : row["isDeleted"] ? .recentlyDeleted
+                : row["keepLocal"] ? .markedKeep : nil
+            if let reason { kept[row["id"]] = reason }
+        }
+        return kept
+    }
+
+    /// Of `ids`, those that aren't in the index (any more).
+    public func missing(among ids: [Int64]) throws -> Set<Int64> {
+        guard !ids.isEmpty else { return [] }
+        let found = try dbPool.read {
+            try Int64.fetchAll($0, sql: "SELECT id FROM photo WHERE id IN (SELECT value FROM json_each(?))", arguments: [Self.jsonList(ids)])
+        }
+        return Set(ids).subtracting(found)
+    }
+
+    /// The keys (`PhotoRecord.key`) of `ids`, to find the photos again in another index.
+    public func keys(of ids: [Int64]) throws -> [String] {
+        guard !ids.isEmpty else { return [] }
+        return try dbPool.read {
+            try String.fetchAll(
+                $0, sql: "SELECT CASE WHEN folderPath = '' THEN stem ELSE folderPath || '/' || stem END FROM photo "
+                    + "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", arguments: [Self.jsonList(ids)])
+        }
+    }
+
+    /// SQL: `photo` has an edited version.
+    private static let hasEditVersion =
+        "EXISTS (SELECT 1 FROM version e WHERE e.photoId = photo.id AND e.kind = '\(VersionKind.edit.rawValue)')"
 
     /// Of `ids`, the photos in connected folders that the library has too, and whether its files are on this Mac (going by
     /// their sizes).

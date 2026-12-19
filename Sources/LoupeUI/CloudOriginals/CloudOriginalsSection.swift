@@ -14,6 +14,8 @@ struct CloudOriginalsSection: View {
 
     private struct Count: Equatable {
         var days: Int
+        var keeping: KeepRule.Choices
+        var removesOld: Bool
         var isUploading: Bool
         var isDownloading: Bool
     }
@@ -21,18 +23,32 @@ struct CloudOriginalsSection: View {
     var body: some View {
         let downloads = model.cloudDownloads
         Section("Originals") {
-            Picker("Keep on this Mac for", selection: Binding(get: { model.keepDays }, set: { model.setKeepDays($0) })) {
-                ForEach(days, id: \.self) { Text("\($0) days").tag($0) }
-            }
-            Text(model.cloudSavingsText)
-            Text((model.removesOriginals ? "" : "Nothing is removed while this is off. ") + "Photos stay on this Mac if they are favorites, edited, marked Keep "
-                + "on This Mac, taken or added in this time, in Recently Deleted, or not confirmed by \(model.cloudName).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
             Toggle("Free up space on this Mac", isOn: Binding(get: { model.removesOriginals }, set: turn))
                 .disabled(model.removalUnavailable != nil && !model.removesOriginals)
             if let reason = model.removalUnavailable { caption(reason) }
             if let problem = model.removalProblem { Text("Loupe turned this off. \(problem.text)").foregroundStyle(.red) }
+            if model.removesOriginals {
+                Group {
+                    Toggle("Remove older photos automatically", isOn: Binding(get: { model.removesOld }, set: model.setRemovesOld))
+                    Picker("Keep on this Mac for", selection: Binding(get: { model.keepDays }, set: { model.setKeepDays($0) })) {
+                        ForEach(days, id: \.self) { Text("\($0) days").tag($0) }
+                    }
+                    .disabled(!model.removesOld)
+                    Toggle("Keep favorites on this Mac", isOn: Binding(get: { model.keeping.favorites }, set: { on in
+                        var keeping = model.keeping
+                        keeping.favorites = on
+                        model.setKeeping(keeping)
+                    }))
+                    Toggle("Keep edited photos on this Mac", isOn: Binding(get: { model.keeping.edited }, set: { on in
+                        var keeping = model.keeping
+                        keeping.edited = on
+                        model.setKeeping(keeping)
+                    }))
+                }
+                .padding(.leading, 16)
+                Text(model.cloudSavingsText)
+                caption(model.stayCaption)
+            }
             if model.holdingStatus.files > 0 {
                 HStack {
                     caption(model.holdingText())
@@ -54,7 +70,10 @@ struct CloudOriginalsSection: View {
                 }
             }
         }
-        .task(id: Count(days: model.keepDays, isUploading: isUploading, isDownloading: downloads.total > 0)) {
+        .task(id: Count(
+            days: model.keepDays, keeping: model.keeping, removesOld: model.removesOld, isUploading: isUploading,
+            isDownloading: downloads.total > 0)
+        ) {
             await model.refreshCloudSavings()
             await model.refreshRemoval()
         }

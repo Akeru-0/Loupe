@@ -146,6 +146,10 @@ public struct SidebarGroup: Identifiable, Sendable {
     var cloudOnlyCount = CloudOnlyCount()
     /// Free up space on this Mac (CloudOriginals/CloudRemoval.swift), per library root, and why the folder can't have it.
     var removalByRoot: [String: RemovalSetting] = [:]
+    /// Whether favorites and edited photos always stay, per library root.
+    var keepingByRoot: [String: KeepRule.Choices] = [:]
+    /// Remove older photos automatically, per library root; off unless turned on.
+    var removesOldByRoot: [String: Bool] = [:]
     var removalUnavailable: String?
     var holdingStatus = HoldingStatus()
     @ObservationIgnored var isFreeingSpace = false
@@ -155,6 +159,8 @@ public struct SidebarGroup: Identifiable, Sendable {
     @ObservationIgnored var holdingInterval: Duration = .seconds(3600)
     /// Photos for Keep Only in Cloud that wait for the backup, and ones another app may have open.
     @ObservationIgnored var keepOnlyInCloud: Set<Int64> = []
+    /// The next run for Keep Only in Cloud says how it went: something was chosen since the last one.
+    @ObservationIgnored var announcesChoice = false
     @ObservationIgnored var originalsInUse: Set<Int64> = []
     @ObservationIgnored var previewSource: any CloudPreviewSource = QuickLookPreviewSource()
     @ObservationIgnored var previewRepair: Task<Library.PreviewRepair, Never>?
@@ -221,6 +227,8 @@ public struct SidebarGroup: Identifiable, Sendable {
     var pendingTopPhotoID: Int64?
     public var showsActivityLog = false
     public var alertMessage: String?
+    /// Why Keep Only in Cloud can't do what was asked (CloudOriginals/CloudRemoval.swift).
+    var cloudAlert: CloudAlert?
     /// The photos the tag editor (⌘T) is open for.
     public var tagEditorPhotoIDs: [Int64]?
     /// The smart album sheet's album, while it's open.
@@ -483,6 +491,7 @@ public struct SidebarGroup: Identifiable, Sendable {
             guard gen == generation else { return }
             isScanning = false
             downloadWantedOriginals(retrying: true)
+            restoreChosen()  // Keep Only in Cloud's photos that haven't left yet
             followConnectedFolders()
             scheduleUpload()
             followHolding()

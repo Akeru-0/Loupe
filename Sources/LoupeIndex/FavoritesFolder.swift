@@ -79,13 +79,16 @@ public struct FavoritesFolder: Sendable {
         var record = loadRecord()
         let fm = FileManager.default
 
+        // Originals only in the cloud, or waiting in the holding folder: never a place to copy to.
+        let away = try awayFiles()
+
         // 1. What changed on either side since the last pass.
         let copies = Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? [])
         for i in record.entries.indices {
             for j in record.entries[i].files.indices {
-                syncPair(&record.entries[i].files[j], report: &report)
+                syncPair(&record.entries[i].files[j], away: away, report: &report)
             }
-            adoptNewFiles(of: &record.entries[i], among: copies, record: record, report: &report)
+            adoptNewFiles(of: &record.entries[i], among: copies, record: record, away: away, report: &report)
         }
 
         // 2. The favorites now, and their files.
@@ -109,12 +112,26 @@ public struct FavoritesFolder: Sendable {
                 }
                 entry.files.removeAll { !photo.files.contains($0.original) && !exists(original: $0.original) }
                 for file in photo.present where !entry.files.contains(where: { $0.original == file }) {
-                    addPair(file, stem: photo.stem, to: &entry, report: &report)
+                    addPair(file, stem: photo.stem, to: &entry, away: away, report: &report)
+                }
+                // An original that left this Mac takes its copy along, or no space would be freed: only a copy that is
+                // what the cloud has. It comes back with the original. A copy with other content stays.
+                for j in entry.files.indices {
+                    guard let sha = away[entry.files[j].original], !sha.isEmpty else { continue }
+                    let copy = folder.appendingPathComponent(entry.files[j].copy)
+                    guard stamp(copy) != nil, (try? FileHash.sha256(of: copy, uncached: true)) == sha else { continue }
+                    do {
+                        try fm.removeItem(at: copy)
+                        report.removed += 1
+                        entry.files[j].copyStamp = nil
+                    } catch {
+                        report.failures.append("\(entry.files[j].copy): \(error.localizedDescription)")
+                    }
                 }
                 record.entries[i] = entry
             } else {
                 var entry = Entry(photo: photo.key, stem: uniqueStem(photo.stem, record: record, copies: remaining), files: [])
-                for file in photo.present { addPair(file, stem: photo.stem, to: &entry, report: &report) }
+                for file in photo.present { addPair(file, stem: photo.stem, to: &entry, away: away, report: &report) }
                 record.entries.append(entry)
             }
         }
@@ -122,15 +139,16 @@ public struct FavoritesFolder: Sendable {
         return report
     }
 
-    /// Copies whichever side changed over the other; when both did, the newer.
-    private func syncPair(_ pair: inout FilePair, report: inout Report) {
+    /// Copies whichever side changed over the other; when both did, the newer. Never to an original that is `away`.
+    private func syncPair(_ pair: inout FilePair, away: [String: String], report: inout Report) {
         let originalURL = url(original: pair.original), copyURL = folder.appendingPathComponent(pair.copy)
         let original = stamp(originalURL), copy = stamp(copyURL)
         let copyChanged = copy != nil && copy != pair.copyStamp
         let originalChanged = original != nil && original != pair.originalStamp
         if copyChanged, original == nil || !originalChanged || copy!.modified > original!.modified {
-            // Back into the library; not when the original went (the photo was moved or deleted: the copy is left).
-            guard original != nil || pair.originalStamp == nil,
+            // Back into the library; not when the original went (the photo was moved or deleted, or the original is only in
+            // the cloud: the copy is left).
+            guard original != nil || pair.originalStamp == nil, away[pair.original] == nil,
                 FileManager.default.fileExists(atPath: originalURL.deletingLastPathComponent().path)
             else { return }
             do {
@@ -147,13 +165,16 @@ public struct FavoritesFolder: Sendable {
                 return report.failures.append("\(pair.copy): \(error.localizedDescription)")
             }
         }
-        pair.originalStamp = stamp(originalURL)
+        // An original that went is remembered as having been there, so a copy is never put in its place later.
+        pair.originalStamp = stamp(originalURL) ?? pair.originalStamp
         pair.copyStamp = stamp(copyURL)
     }
 
     /// Files an editor added next to the photo's copies (`<stem>-edited.jpg`, a first sidecar) are copied next to
     /// the original, named after it, and kept in step from then on. Never over a file that is there.
-    private func adoptNewFiles(of entry: inout Entry, among copies: Set<String>, record: Record, report: inout Report) {
+    private func adoptNewFiles(
+        of entry: inout Entry, among copies: Set<String>, record: Record, away: [String: String], report: inout Report
+    ) {
         let known = Set(record.entries.flatMap { $0.files.map(\.copy) })
         let otherStems = record.entries.map(\.stem).filter { $0 != entry.stem }
         let parts = entry.photo.split(separator: "/").map(String.init)
@@ -166,21 +187,21 @@ public struct FavoritesFolder: Sendable {
             else { continue }
             let rest = String(name.dropFirst(entry.stem.count))
             let original = (folderPath.isEmpty ? "" : folderPath + "/") + originalStem + rest
-            guard !exists(original: original) else { continue }
+            guard !exists(original: original), away[original] == nil else { continue }
             var pair = FilePair(original: original, copy: name)
-            syncPair(&pair, report: &report)
+            syncPair(&pair, away: away, report: &report)
             if pair.originalStamp != nil { entry.files.append(pair) }
         }
     }
 
-    private func addPair(_ original: String, stem: String, to entry: inout Entry, report: inout Report) {
+    private func addPair(_ original: String, stem: String, to entry: inout Entry, away: [String: String], report: inout Report) {
         let name = String(original.split(separator: "/").last ?? "")
         let copy = name.lowercased().hasPrefix(stem.lowercased())
             ? entry.stem + name.dropFirst(stem.count) : entry.stem + " " + name
         if entry.files.contains(where: { $0.copy.lowercased() == copy.lowercased() }) { return }
         var pair = FilePair(original: original, copy: copy)
         // An old file of that name (left by an earlier library state) is replaced by this photo's.
-        syncPair(&pair, report: &report)
+        syncPair(&pair, away: away, report: &report)
         if pair.copyStamp != nil { entry.files.append(pair) }
     }
 
@@ -217,6 +238,17 @@ public struct FavoritesFolder: Sendable {
     }
 
     // MARK: - Library side
+
+    /// The library's files whose originals aren't here: only in the cloud, or in the holding folder. With the SHA-256 of
+    /// the cloud's copy where it is recorded, "" where not.
+    func awayFiles() throws -> [String: String] {
+        try index.dbPool.read { db in
+            var away: [String: String] = [:]
+            for path in try String.fetchAll(db, sql: "SELECT path FROM version WHERE isCloudOnly = 1") { away[path] = "" }
+            for row in try Row.fetchAll(db, sql: "SELECT path, sha256 FROM cloud_only_file") { away[row["path"]] = row["sha256"] }
+            return away
+        }
+    }
 
     struct Favorite {
         var key: String

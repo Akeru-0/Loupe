@@ -7,6 +7,8 @@ public enum KeepReason: Hashable, Sendable, CaseIterable {
     case downloaded
     /// Something about the photo isn't known.
     case unknown
+    /// Another app's sidecar per file (`IMG_1.CR2.xmp`): such a photo always stays.
+    case otherApp
 }
 
 /// Which originals may be only in the cloud. Pure; what removes them is `OriginalRemoval`.
@@ -46,6 +48,19 @@ public enum KeepRule {
             facts.addedAt = addedAt.map { _ in .distantPast }
             facts.downloadedAt = nil
             return facts
+        }
+    }
+
+    /// What always stays, as chosen for a library in Settings ▸ Cloud. Both are on unless the user turns one off. Off, such
+    /// photos are treated like any other; marks, Recently Deleted and every check still count.
+    public struct Choices: Codable, Equatable, Sendable {
+        public var favorites: Bool
+        /// Photos with LightCraft edits or an edited version (`IMG_1-edited.jpg`).
+        public var edited: Bool
+
+        public init(favorites: Bool = true, edited: Bool = true) {
+            self.favorites = favorites
+            self.edited = edited
         }
     }
 
