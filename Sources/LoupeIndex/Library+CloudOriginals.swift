@@ -248,9 +248,11 @@ extension Library {
                     made = try CloudUploadPass.makeFolders(for: to, under: base)
                     try Self.moveWithoutReplacing(Self.url(from, in: base), to: Self.url(to, in: base))
                     moved.append((from, to))
+                    cloudActivity.info(.move, "Moved \(from) → \(to) to follow the library")
                 } catch {
                     CloudUploadPass.removeFolders(made, under: base)
                     log("Could not move an original in the cloud: \(error.localizedDescription)")
+                    cloudActivity.warning(.move, "Couldn't move \(from) → \(to): \(error.localizedDescription). It stays where it is")
                     done.files[i] = entry.files[i]  // it is where it was
                 }
                 done.files[i].movedFrom = nil
@@ -278,8 +280,10 @@ extension Library {
                 // Found at neither place, it is recorded where it was, as the backup's record says.
                 if MissingOriginal(cloudFolder: entry.cloudFolder, file: settled.files[i]).isAsRecorded {
                     moved.append((from, file.cloudPath))
+                    cloudActivity.info(.move, "An interrupted move had finished: \(from) → \(file.cloudPath)")
                 } else {
                     settled.files[i].cloudPath = from
+                    cloudActivity.info(.move, "An interrupted move hadn't happened: \(from) stays")
                 }
             }
             guard settled != entry else { continue }
@@ -338,6 +342,9 @@ extension Library {
         let size = wanted.reduce(0) { $0 + $1.file.size }
         // Both the cloud's copy and the one in the library take space for a while.
         if let free = provider.freeSpace(at: location.rootURL), free - 2 * size < Self.downloadReserve {
+            cloudActivity.warning(
+                .download, "Not enough free space to download \(CloudActivity.count(wanted.count, "original")) "
+                    + "(\(CloudActivity.size(size)))")
             throw CloudOriginalError.noSpace
         }
         let downloads = CloudRecords.directory(in: location.rootURL).appendingPathComponent("downloads", isDirectory: true)
@@ -464,9 +471,15 @@ extension Library {
         _ original: MissingOriginal, to temp: URL, provider: any CloudProvider, progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let cloudURL = original.cloudURL, file = original.file
-        guard let stamp = FileHash.stamp(cloudURL) else { throw CloudOriginalError.unavailable }
+        guard let stamp = FileHash.stamp(cloudURL) else {
+            cloudActivity.error(.download, "Couldn't download \(file.path): the cloud's copy \(file.cloudPath) isn't there")
+            throw CloudOriginalError.unavailable
+        }
         let name = (file.path as NSString).lastPathComponent
-        guard stamp.size == file.size else { throw CloudOriginalError.changed(name) }
+        guard stamp.size == file.size else {
+            cloudActivity.error(.download, "Didn't download \(file.path): the cloud's copy was changed")
+            throw CloudOriginalError.changed(name)
+        }
         let wasOnlineOnly = provider.isOnlineOnly(cloudURL)
         do {
             try await provider.download(
@@ -474,6 +487,7 @@ extension Library {
         } catch {
             if error is CancellationError { throw error }
             log("Could not download \(name): \(error.localizedDescription)")
+            cloudActivity.error(.download, "Couldn't download \(file.path): \(error.localizedDescription)")
             if (error as? POSIXError)?.code == .ENOSPC || (error as? CocoaError)?.code == .fileWriteOutOfSpace {
                 throw CloudOriginalError.noSpace
             }
@@ -481,7 +495,11 @@ extension Library {
         }
         let isRight = try FileHash.sha256(of: temp, uncached: true) == file.sha256
         try await makeOnlineOnlyAgain(original, wasOnlineOnly: wasOnlineOnly, provider: provider)
-        guard isRight else { throw CloudOriginalError.changed(name) }
+        guard isRight else {
+            cloudActivity.error(.download, "Didn't keep \(file.path): the downloaded file isn't the original")
+            throw CloudOriginalError.changed(name)
+        }
+        cloudActivity.success(.download, "Downloaded \(file.path) (\(CloudActivity.size(file.size)))")
         var times = [timespec](repeating: timespec(), count: 2)
         let seconds = file.modified.rounded(.down)
         times[0].tv_nsec = Int(UTIME_OMIT)

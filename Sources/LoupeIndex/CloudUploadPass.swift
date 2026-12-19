@@ -68,6 +68,7 @@ final class CloudUploadPass {
     private let tracksUploads: Bool
     private let covering: Set<String>
     private let onMove: @Sendable (CloudMoveStep) -> Void
+    private let activity: CloudActivity
 
     private var report = CloudUploadReport()
     private var current = Set<String>()
@@ -94,12 +95,16 @@ final class CloudUploadPass {
     private var refused = Set<String>()
     private var nextEvictions: Duration
     private var shown = CloudUploadProgress(done: 0, total: 0)
+    /// For the pass's last line in Cloud Activity.
+    private var confirmedCount = 0, movedCount = 0
 
     init(
         index: LibraryIndex, root: URL, destination: URL, folder: String, provider: any CloudProvider,
         limits: CloudUploadLimits, speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = [],
-        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }, progress: @escaping @Sendable (CloudUploadProgress) -> Void
+        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }, activity: CloudActivity = .none,
+        progress: @escaping @Sendable (CloudUploadProgress) -> Void
     ) {
+        self.activity = activity
         self.onMove = onMove
         self.index = index
         self.root = root
@@ -122,6 +127,8 @@ final class CloudUploadPass {
         report.total = current.count
         shown.total = current.count
         try loadRecords()
+        activity.info(.upload, "Pass started: \(CloudActivity.count(current.count, "file")) in the library, "
+            + "\(records.count.formatted()) uploaded before" + (waiting.isEmpty ? "" : ", \(waiting.count.formatted()) not confirmed yet"))
         for record in records.values where !current.contains(record.path) && record.isOurs && record.sha256 != nil {
             moved[record.size, default: []].append(record.path)
         }
@@ -143,9 +150,23 @@ final class CloudUploadPass {
             }
         } catch let pause as CloudUploadPause {
             report.paused = pause
+            switch pause {
+            case .lowDiskSpace:
+                activity.warning(.upload, "Paused: low disk space. Less than \(CloudActivity.size(limits.reserve)) would stay free")
+            case .noConfirmation: activity.warning(.upload, "Paused: the cloud hasn't confirmed anything for a long time")
+            }
         }
         if tracksUploads {
             report.notEvicted = records.values.count { $0.isOurs && $0.confirmedAt != nil && !$0.isEvicted }
+        }
+        let summary = "\(report.uploaded.formatted()) copied, \(confirmedCount.formatted()) confirmed, \(movedCount.formatted()) moved, "
+            + "\(report.failed.formatted()) failed" + (report.notEvicted > 0 ? ", \(report.notEvicted.formatted()) still on this Mac" : "")
+        if report.paused != nil {
+            activity.warning(.upload, "Pass paused: " + summary)
+        } else if report.failed > 0 {
+            activity.warning(.upload, "Pass finished: " + summary)
+        } else {
+            activity.success(.upload, "Pass finished: " + summary)
         }
         // Failures of files that are no longer in the library (moved, deleted) are moot.
         for path in failing where !current.contains(path) { try clearFailure(path) }
@@ -324,6 +345,8 @@ final class CloudUploadPass {
             }
         }
         onMove(.moved)
+        activity.info(.move, "Moved \(record.cloudPath) → \(target) to follow the library")
+        movedCount += 1
         var copy = record
         (copy.path, copy.size, copy.modified, copy.cloudPath, copy.confirmedAt) = (file, stamp.size, stamp.modified, target, nil)
         do { try write(removing: record, adding: copy) } catch {  // the record stays, so the copy goes back
@@ -536,10 +559,14 @@ final class CloudUploadPass {
             if let cloud = FileHash.stamp(url) {
                 if !record.isAsLeft(cloud) {
                     record.isOurs = false  // someone else's now
+                    activity.warning(.confirm, "\(record.cloudPath) was changed in the upload folder; it is no longer Loupe's copy")
                 } else if provider.isUploaded(url) {
-                    record.isEvicted = evict(url)
+                    record.isEvicted = evict(url, record.cloudPath)
                     if !record.isEvicted { refused.insert(path) }
                     record.confirmedAt = Date().timeIntervalSince1970
+                    confirmedCount += 1
+                    activity.success(
+                        .confirm, "Confirmed \(record.cloudPath)" + (record.isEvicted ? ", now online-only" : ", still on this Mac"))
                 } else {
                     continue
                 }
@@ -547,6 +574,7 @@ final class CloudUploadPass {
             } else {  // removed in the cloud before it was confirmed: uploaded again
                 try checkFolderIsThere()
                 try forget(record)
+                activity.warning(.confirm, "\(record.cloudPath) was removed before the cloud confirmed it; it is uploaded again")
             }
             waiting[path] = nil
             settled = true
@@ -567,8 +595,9 @@ final class CloudUploadPass {
             }
             let url = Self.url(record.cloudPath, under: destination)
             guard let cloud = FileHash.stamp(url), record.isAsLeft(cloud), provider.isUploaded(url) else { continue }
-            if evict(url) {
+            if evict(url, record.cloudPath) {
                 record.isEvicted = true
+                activity.info(.confirm, "Made \(record.cloudPath) online-only")
                 try save(record)
                 refused.remove(path)
                 refusedInARow = 0
@@ -580,7 +609,8 @@ final class CloudUploadPass {
         nextEvictions = time.now() + limits.evictionRetryDelay
     }
 
-    private func evict(_ url: URL) -> Bool {
+    /// The first refusal of a pass is logged; later ones are only counted at its end.
+    private func evict(_ url: URL, _ cloudPath: String) -> Bool {
         do {
             try provider.evict(url)
             return true
@@ -589,6 +619,8 @@ final class CloudUploadPass {
                 let error = error as NSError
                 let inner = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
                 report.evictionRefusal = "\(error.domain) \(error.code)\(inner)"
+                activity.warning(
+                    .confirm, "The cloud refused to make \(cloudPath) online-only (\(report.evictionRefusal!)); Loupe tries again later")
             }
             return false
         }
@@ -626,6 +658,7 @@ final class CloudUploadPass {
         if tracksUploads { waiting[file] = time.now() + limits.pollInterval }
         noteProgress()
         report.uploaded += 1
+        activity.info(.upload, "Copied \(file == cloudPath ? file : "\(file) → \(cloudPath)") (\(CloudActivity.size(stamp.size)))")
     }
 
     /// The file was there already. It is Loupe's only if Loupe uploaded it for a photo that has since been moved here
@@ -657,6 +690,7 @@ final class CloudUploadPass {
             record.confirmedAt = Date().timeIntervalSince1970
         }
         try save(record)
+        activity.info(.upload, "\(cloudPath) is in the upload folder already" + (file == cloudPath ? "" : " for \(file)"))
     }
 
     /// Loupe's record of a copy that isn't where it was, with what was found at another place (size and time) and the
@@ -701,6 +735,7 @@ final class CloudUploadPass {
         }
         failing.insert(file)
         report.failed += 1
+        activity.error(.upload, "Couldn't upload \(file): \(message)")
         if report.firstFailure == nil { report.firstFailure = "\((file as NSString).lastPathComponent): \(message)" }
     }
 
@@ -729,6 +764,10 @@ final class CloudUploadPass {
     private func showWaiting(_ isWaiting: Bool) {
         guard shown.isWaiting != isWaiting else { return }
         shown.isWaiting = isWaiting
+        if isWaiting {
+            activity.info(.confirm, "Waiting for the cloud to confirm \(CloudActivity.count(waiting.count, "file")) "
+                + "(\(CloudActivity.size(waitingBytes)))")
+        }
         progress(shown)
     }
 

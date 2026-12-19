@@ -112,7 +112,7 @@ extension AppModel {
         }
         let uploader = CloudUploader(
             index: library.index, root: library.location.rootURL, destination: folder, provider: uploadProvider,
-            speed: uploadSpeedLimit, covering: Set(coveringFolders))
+            speed: uploadSpeedLimit, covering: Set(coveringFolders), activity: cloudActivity)
         uploadRetry?.cancel()
         uploadRetry = nil
         uploadRetryWait = nil
@@ -180,6 +180,12 @@ extension AppModel {
         let delay = delay ?? uploadRetryDelay
         uploadRetry?.cancel()
         uploadRetryWait = DateInterval(start: Date(), duration: delay / .seconds(1))
+        if let wait = uploadRetryWait {
+            let seconds = Int(wait.duration.rounded())
+            cloudActivity.info(
+                .retry, "Next try at \(wait.end.formatted(date: .omitted, time: .standard)) "
+                    + "(in \(seconds < 60 ? "\(seconds) s" : "\(seconds / 60) min"))")
+        }
         let stuck = Duration.seconds(Date().timeIntervalSince(uploadLastProgress ?? Date()))
         let awake = stayingAwake ? min(max(uploadAwakeLimit - stuck, .zero), delay) : .zero
         uploadAwake.isWanted = awake > .zero
@@ -202,10 +208,18 @@ extension AppModel {
         network.observe { [weak self] isOnline in
             guard let self else { return }
             let isBack = isOffline && isOnline
+            if isBack { cloudActivity.success(.network, "Back online") }
+            if !isOnline, !isOffline { cloudActivity.warning(.network, "Offline") }
             isOffline = !isOnline
             guard isBack, uploadRetry != nil, waitsForTheCloud else { return }
             retryUpload(stayingAwake: true, after: uploadReconnectDelay)
         }
+    }
+
+    /// Try Now and Upload Now: a pass at once, which Cloud Activity notes.
+    func tryUploadNow() {
+        cloudActivity.info(.retry, uploadRetryWait == nil ? "Upload Now" : "Try Now")
+        scheduleUpload()
     }
 
     /// Paused for something the connection may fix; low disk space isn't.

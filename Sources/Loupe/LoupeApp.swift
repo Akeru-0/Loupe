@@ -8,7 +8,7 @@ struct LoupeApp: App {
     private let model: AppModel
 
     init() {
-        model = AppModel(nextcloud: Nextcloud(secrets: KeychainSecrets()))
+        model = AppModel(nextcloud: Nextcloud(secrets: KeychainSecrets()), cloudLogDirectory: AppModel.defaultLogsDirectory)
         // Only the installed app updates itself: a development build has no feed and isn't in an app bundle that
         // Sparkle could replace.
         if Bundle.main.bundleURL.pathExtension == "app", Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {
@@ -31,6 +31,11 @@ struct LoupeApp: App {
         Settings {
             SettingsView(model: model)
         }
+        // Listed in the Window menu.
+        Window("Cloud Activity", id: CloudActivityView.windowID) {
+            CloudActivityView(log: model.cloudActivityLog)
+        }
+        .defaultSize(width: 860, height: 480)
     }
 }
 

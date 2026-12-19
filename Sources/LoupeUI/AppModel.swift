@@ -50,6 +50,9 @@ public struct SidebarGroup: Identifiable, Sendable {
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Loupe", isDirectory: true)
     public nonisolated static let defaultCacheDirectory = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("Loupe", isDirectory: true)
+    /// ~/Library/Logs/Loupe, for Cloud Activity's file.
+    public nonisolated static let defaultLogsDirectory = FileManager.default
+        .urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/Loupe", isDirectory: true)
     static let settingsKey = "library.settings"
 
     public private(set) var library: Library?
@@ -145,6 +148,10 @@ public struct SidebarGroup: Identifiable, Sendable {
     @ObservationIgnored var uploadAwakeLimit: Duration = .seconds(2 * 60 * 60)
     /// When a file was last copied or confirmed, or the first try since began; nil once a pass has finished.
     @ObservationIgnored var uploadLastProgress: Date?
+    /// Cloud Activity (CloudActivityLog.swift): what the cloud work does, line by line, and where it is written.
+    @ObservationIgnored public let cloudActivityLog: CloudActivityModel
+    @ObservationIgnored let cloudActivityRecorder: CloudActivityRecorder
+    var cloudActivity: CloudActivity { cloudActivityRecorder.activity }
     /// Originals only in the cloud (CloudOriginals/): the downloads, the days setting and the dry run's result.
     @ObservationIgnored private(set) lazy var cloudDownloads = makeCloudDownloads()
     var keepDays = KeepRule.defaultDays
@@ -297,7 +304,8 @@ public struct SidebarGroup: Identifiable, Sendable {
         rootOverride: String? = UserDefaults.standard.string(forKey: "LoupeRoot"),
         supportDirectory: URL = AppModel.defaultSupportDirectory,
         cacheDirectory: URL = AppModel.defaultCacheDirectory,
-        nextcloud: Nextcloud? = nil
+        nextcloud: Nextcloud? = nil,
+        cloudLogDirectory: URL? = nil
     ) {
         var registry = FeatureRegistry()
         for feature in BuiltInFeatures.all { feature.register(in: &registry) }
@@ -309,6 +317,11 @@ public struct SidebarGroup: Identifiable, Sendable {
         self.rootOverride = rootOverride
         self.supportDirectory = supportDirectory
         self.cacheDirectory = cacheDirectory
+        let activityLog = CloudActivityModel(logFile: cloudLogDirectory?.appendingPathComponent(CloudLogFile.name))
+        cloudActivityLog = activityLog
+        cloudActivityRecorder = CloudActivityRecorder(directory: cloudLogDirectory) { events in
+            Task { @MainActor in activityLog.append(events) }
+        }
         settings = Self.loadSettings(from: preferences)
         loadSidebarArrangement()
         loadUploadFolders()
@@ -462,7 +475,7 @@ public struct SidebarGroup: Identifiable, Sendable {
 
         let settings = effectiveSettings
         let registry = registry
-        let support = supportDirectory, cache = cacheDirectory
+        let support = supportDirectory, cache = cacheDirectory, activity = cloudActivity
         openTask = Task { [weak self] in
             await old?.stop()
             // The cancelled open or scan winds down before the new library touches the index (it may be the same file).
@@ -472,7 +485,8 @@ public struct SidebarGroup: Identifiable, Sendable {
                 Result {
                     try Library(
                         location: LocalFolderLocation(rootURL: URL(fileURLWithPath: settings.rootPath, isDirectory: true)),
-                        settings: settings, registry: registry, supportDirectory: support, cacheDirectory: cache)
+                        settings: settings, registry: registry, supportDirectory: support, cacheDirectory: cache,
+                        cloudActivity: activity)
                 }
             }.value
             guard let self, gen == self.generation, !Task.isCancelled else {

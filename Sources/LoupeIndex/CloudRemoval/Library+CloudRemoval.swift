@@ -42,8 +42,10 @@ extension Library {
         var run = RemovalRun(
             folder: CloudUploader.recordedPath(of: cloudFolder), days: days, keeping: keeping, ids: ids, provider: provider,
             limits: limits, now: now, inUse: inUse)
+        cloudActivity.info(.remove, ids.map { "Run started for \(CloudActivity.count($0.count, "chosen photo"))" } ?? "Run started")
         await carryOut(&run, backupFinished: backupFinished, removingOld: removingOld)
         logRemoval(run.report)
+        noteRemovalActivity(run.report)
         return run.report
     }
 
@@ -212,6 +214,7 @@ extension Library {
         let temp = downloads.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let wasOnlineOnly = run.provider.isOnlineOnly(copy.cloudURL)
+        cloudActivity.info(.remove, "Reading \(copy.file.cloudPath) from the cloud to compare it (\(CloudActivity.size(size)))")
         do {
             try await run.provider.download(
                 copy.cloudURL, to: temp, timeout: .seconds(30 + Double(size) / CloudUploadLimits().slowestUpload), progress: { _ in })
@@ -370,6 +373,7 @@ extension Library {
                 moved.append((held.photo.files[i], one.files[i].url))
             } catch {
                 log("Could not remove an original: \(error)")
+                cloudActivity.error(.remove, "Couldn't move \(held.photo.files[i].path) to the holding folder: \(error)")
                 problem = error == .notInCloud ? .notInCloud : error == .notRecorded ? .notListed : .moveFailed
                 break
             }
@@ -379,6 +383,9 @@ extension Library {
             do {
                 _ = try holding.finish(held)
                 await onRemovalStep(.finished)
+                cloudActivity.info(
+                    .remove, "Moved \(moved.map { $0.file.path }.joined(separator: ", ")) to the holding folder "
+                        + "(\(CloudActivity.size(one.bytes)))")
                 return nil
             } catch { problem = .moveFailed }
         }
@@ -492,13 +499,18 @@ extension Library {
                     try OriginalRemoval.deleteFromHolding(hashed, file, of: held, in: holding, clock: clock, proof: proof)
                 } catch {
                     log("Kept a removed original: \(error)")
+                    cloudActivity.error(.remove, "Didn't delete \(file.path) from the holding folder: \(error)")
                     problem = error == .notInCloud ? .notInCloud : error == .notRecorded ? .notListed : .holdingDamaged
                     break
                 }
                 run.report.deletedFiles += 1
                 run.report.deletedBytes += file.size
+                cloudActivity.success(.remove, "Deleted \(file.path) after 7 days (\(CloudActivity.size(file.size)))")
                 await onRemovalStep(.deleted)
             }
+        }
+        if problem == nil, mustStay {
+            cloudActivity.info(.remove, "\(held.photo.files.first?.path ?? "A photo") stays on this Mac after all; putting it back")
         }
         if problem != nil || mustStay {
             run.report.returnedFiles += await putBackLocked([held]).files
@@ -572,6 +584,7 @@ extension Library {
             let url = held.url(of: file)
             guard let hashed = await HashedFile.read(url), hashed.sha256 == file.sha256 else {
                 result.failed += 1
+                cloudActivity.warning(.putBack, "\(file.path) in the holding folder was changed or can't be read; it stays there")
                 continue
             }
             await onRemovalStep(.returning)
@@ -585,6 +598,7 @@ extension Library {
                 if suffix == nil { suffix = freeSuffix(for: held) }
                 guard let suffix, let path = Self.suffixed(file.path, in: held, suffix, settings.editMarkers) else {
                     result.failed += 1
+                    cloudActivity.warning(.putBack, "No free name to put back \(file.path); it stays in the holding folder")
                     continue
                 }
                 place.path = path
@@ -596,10 +610,14 @@ extension Library {
                 try Self.moveWithoutReplacing(url, to: target)
             } catch {
                 log("Could not put an original back: \((error as? OriginalRemoval.Refusal).map { "\($0)" } ?? error.localizedDescription)")
+                cloudActivity.warning(
+                    .putBack, "Couldn't put back \(file.path): "
+                        + ((error as? OriginalRemoval.Refusal).map { "\($0)" } ?? error.localizedDescription))
                 result.failed += 1
                 continue
             }
             result.files += 1
+            cloudActivity.success(.putBack, "Put back \(place.path)" + (place.path == file.path ? "" : " (was \(file.path))"))
             paths.append(place.path)
             await onRemovalStep(.returned)
             noteReturn(of: file, at: place.path, place.entry)
@@ -798,6 +816,46 @@ extension Library {
                 + "the library. They wait 7 days in the holding folder.")
         }
         if let problem = report.problem { log("Free up space was stopped. \(problem.text)") }
+    }
+
+    /// The run's last line in Cloud Activity: what it did, and why photos stayed, counted.
+    private nonisolated func noteRemovalActivity(_ report: RemovalReport) {
+        if let problem = report.problem { return cloudActivity.error(.remove, "Stopped: \(problem.text)") }
+        if let block = report.block, report.files + report.deletedFiles + report.returnedFiles == 0 {
+            return cloudActivity.info(.remove, "Nothing removed: \(block.text)")
+        }
+        var did: [String] = []
+        if report.photos > 0 {
+            did.append("moved \(CloudActivity.count(report.photos, "photo")) (\(CloudActivity.size(report.bytes))) to the holding folder")
+        }
+        if report.deletedFiles > 0 {
+            did.append("deleted \(CloudActivity.count(report.deletedFiles, "file")) (\(CloudActivity.size(report.deletedBytes)))")
+        }
+        if report.returnedFiles > 0 { did.append("put back \(CloudActivity.count(report.returnedFiles, "file"))") }
+        var stayed: [String] = []
+        if report.unconfirmed > 0 { stayed.append("\(report.unconfirmed.formatted()) not confirmed by the cloud") }
+        if report.skipped > 0 { stayed.append("\(report.skipped.formatted()) open, just changed, locked or without a preview") }
+        if report.unproven > 0 { stayed.append("\(report.unproven.formatted()) to be compared with the cloud later") }
+        for (reason, n) in report.kept.sorted(by: { "\($0.key)" < "\($1.key)" }) where n > 0 {
+            stayed.append("\(n.formatted()) \(Self.reasonText(reason))")
+        }
+        let text = "Run finished: " + (did.isEmpty ? "nothing moved" : did.joined(separator: ", ")) + (stayed.isEmpty ? "" : ". Stayed: " + stayed.joined(separator: ", "))
+            + (report.hasMore ? ". More next hour" : "")
+        if report.photos > 0 || report.deletedFiles > 0 { cloudActivity.success(.remove, text) } else { cloudActivity.info(.remove, text) }
+    }
+
+    private static func reasonText(_ reason: KeepReason) -> String {
+        switch reason {
+        case .favorite: "favorites"
+        case .edited: "edited"
+        case .recent: "recent"
+        case .markedKeep: "marked Keep on This Mac"
+        case .recentlyDeleted: "in Recently Deleted"
+        case .notInCloud: "not in the cloud"
+        case .downloaded: "downloaded recently"
+        case .unknown: "not known well enough"
+        case .otherApp: "with another app's sidecar"
+        }
     }
 
     private static func count(_ n: Int, _ word: String) -> String { n == 1 ? "1 \(word)" : "\(n.formatted()) \(word)s" }

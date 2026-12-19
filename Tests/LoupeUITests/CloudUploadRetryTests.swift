@@ -230,6 +230,28 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         await model.library?.stop()
     }
 
+    /// Cloud Activity has the pass, the wait for the next try, the connection, and Try Now.
+    @Test func cloudActivitySaysWhenItTriesAgainAndWhy() async throws {
+        let model = try await openModel(retry: .seconds(60))
+        let network = FakeNetwork()
+        model.network = network
+        model.watchNetwork()
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.paused == .lowDiskSpace && model.uploadRetry != nil }
+        network.isOnline = false
+        network.isOnline = true
+        model.tryUploadNow()
+        func lines() -> [String] { model.cloudActivityLog.lines.map { "\($0.event.category.label) \($0.event.message)" } }
+        try await wait { lines().contains("RETRY Try Now") }
+        let all = lines()
+        #expect(all.contains { $0.hasPrefix("UPLOAD Pass started: 1 file in the library") })
+        #expect(all.contains { $0.hasPrefix("UPLOAD Paused: low disk space") })
+        #expect(all.contains { $0.hasPrefix("RETRY Next try at ") && $0.hasSuffix("(in 1 min)") })
+        #expect(all.contains("NETWORK Offline") && all.contains("NETWORK Back online"))
+        #expect(all.firstIndex(of: "NETWORK Offline")! < all.firstIndex(of: "NETWORK Back online")!)
+        await model.library?.stop()
+    }
+
     /// Low disk space doesn't come back with the connection; nor does anything happen without a waiting retry.
     @Test func theConnectionAloneStartsNoPass() async throws {
         let model = try await openModel(retry: .seconds(60))

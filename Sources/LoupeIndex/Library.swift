@@ -33,6 +33,8 @@ public actor Library {
     nonisolated let holding: HoldingFolder
     /// The cloud's copies of originals that are being downloaded.
     nonisolated let downloading = CloudCopiesInUse()
+    /// Downloads, removals, put-backs and moves in the cloud, for Cloud Activity.
+    public nonisolated let cloudActivity: CloudActivity
     /// Whether a scan of the whole library has succeeded since it was opened.
     private(set) var hasScanned = false
     var isRemovingOriginals = false
@@ -62,8 +64,9 @@ public actor Library {
 
     public init(
         location: any StorageLocation, settings: LibrarySettings, registry: FeatureRegistry,
-        supportDirectory: URL, cacheDirectory: URL
+        supportDirectory: URL, cacheDirectory: URL, cloudActivity: CloudActivity = .none
     ) throws {
+        self.cloudActivity = cloudActivity
         self.location = location
         self.registry = registry
         self.settings = settings

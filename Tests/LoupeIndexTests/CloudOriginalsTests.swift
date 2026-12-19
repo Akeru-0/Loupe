@@ -60,10 +60,13 @@ struct CloudEnv {
         await library.setSettleDelay(0)
     }
 
-    static func open(_ lib: TestLibrary, _ support: URL, _ registry: FeatureRegistry = FeatureRegistry()) throws -> Library {
+    static func open(
+        _ lib: TestLibrary, _ support: URL, _ registry: FeatureRegistry = FeatureRegistry(), activity: CloudActivity = .none
+    ) throws -> Library {
         try Library(
             location: LocalFolderLocation(rootURL: lib.root), settings: LibrarySettings(rootPath: lib.root.path),
-            registry: registry, supportDirectory: support, cacheDirectory: support.appendingPathComponent("cache"))
+            registry: registry, supportDirectory: support, cacheDirectory: support.appendingPathComponent("cache"),
+            cloudActivity: activity)
     }
 
     var index: LibraryIndex { library.index }

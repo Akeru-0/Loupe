@@ -131,22 +131,24 @@ public final class CloudUploader: Sendable {
     private let covering: Set<String>
     /// Called when a copy was moved and isn't recorded yet (tests).
     private let onMove: @Sendable (CloudMoveStep) -> Void
+    private let activity: CloudActivity
 
     public convenience init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider = SystemCloudProvider(),
         limits: CloudUploadLimits = CloudUploadLimits(), speed: CloudUploadSpeed = CloudUploadSpeed(bytesPerSecond: nil),
-        covering: Set<String> = []
+        covering: Set<String> = [], activity: CloudActivity = .none
     ) {
         self.init(
             index: index, root: root, destination: destination, provider: provider, limits: limits, speed: speed,
-            time: .system(), covering: covering)
+            time: .system(), covering: covering, activity: activity)
     }
 
     init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider, limits: CloudUploadLimits,
         speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = [],
-        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }
+        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }, activity: CloudActivity = .none
     ) {
+        self.activity = activity
         self.onMove = onMove
         self.covering = covering
         self.speed = speed
@@ -163,11 +165,22 @@ public final class CloudUploader: Sendable {
     @concurrent public func run(
         progress: @escaping @Sendable (CloudUploadProgress) -> Void = { _ in }
     ) async throws -> CloudUploadReport {
-        let folder = try checkDestination()
-        return try await CloudUploadPass(
-            index: index, root: root, destination: destination, folder: folder, provider: provider, limits: limits,
-            speed: speed, time: time, covering: covering, onMove: onMove, progress: progress
-        ).run()
+        do {
+            let folder = try checkDestination()
+            return try await CloudUploadPass(
+                index: index, root: root, destination: destination, folder: folder, provider: provider, limits: limits,
+                speed: speed, time: time, covering: covering, onMove: onMove, activity: activity, progress: progress
+            ).run()
+        } catch {
+            switch error {
+            case is CancellationError: activity.info(.upload, "Pass stopped")
+            case CloudUploadError.folderUnavailable: activity.error(.upload, "Pass ended: the upload folder isn't available")
+            case CloudUploadError.folderOverlapsLibrary:
+                activity.error(.upload, "Pass ended: the upload folder can't be inside the library, or contain it")
+            default: activity.error(.upload, "Pass ended: \(error.localizedDescription)")
+            }
+            throw error
+        }
     }
 
     /// The folder's real path.

@@ -41,6 +41,23 @@ final class RemovalCloud: CloudProvider, @unchecked Sendable {
     }
 }
 
+/// Cloud Activity's events, as they were emitted.
+final class CollectedActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [CloudActivity.Event] = []
+
+    var activity: CloudActivity { CloudActivity { event in self.lock.withLock { self.collected.append(event) } } }
+    var events: [CloudActivity.Event] { lock.withLock { collected } }
+    func clear() { lock.withLock { collected = [] } }
+
+    /// "UPLOAD Copied Trip/IMG_1.jpg (…)".
+    var lines: [String] { events.map { "\($0.category.label) \($0.message)" } }
+
+    func contains(_ category: CloudActivity.Category, _ level: CloudActivity.Level? = nil, _ prefix: String) -> Bool {
+        events.contains { $0.category == category && (level == nil || $0.level == level) && $0.message.hasPrefix(prefix) }
+    }
+}
+
 /// A row of `upload_state`, for tests.
 struct UploadRow: Codable, FetchableRecord, Sendable {
     var path: String
@@ -86,13 +103,15 @@ final class RemovalEnv {
     var day = 60.0
     /// Called when the backup has moved a copy and not written it down yet.
     var onMove: @Sendable (CloudMoveStep) -> Void = { _ in }
+    /// What the library and the backup said in Cloud Activity.
+    let activity = CollectedActivity()
 
     init(registry: FeatureRegistry = FeatureRegistry()) async throws {
         (lib, cloud) = (try TestLibrary(), try TestLibrary())
         support = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("loupe-support-\(UUID().uuidString)")
         self.registry = registry
-        library = try CloudEnv.open(lib, support, registry)
+        library = try CloudEnv.open(lib, support, registry, activity: activity.activity)
         await prepare()
     }
 
@@ -119,7 +138,7 @@ final class RemovalEnv {
                 try FileManager.default.removeItem(at: support.appendingPathComponent(name))
             }
         }
-        library = try CloudEnv.open(lib, support, registry)
+        library = try CloudEnv.open(lib, support, registry, activity: activity.activity)
         await prepare()
         _ = await library.initialSync()
     }
@@ -146,7 +165,7 @@ final class RemovalEnv {
         (limits.stallTimeout, limits.pollInterval, limits.slowestUpload) = (.milliseconds(20), .milliseconds(5), 1e12)
         _ = try await CloudUploader(
             index: index, root: lib.root, destination: cloud.root, provider: provider, limits: limits,
-            speed: CloudUploadSpeed(bytesPerSecond: nil), time: .system(), onMove: onMove
+            speed: CloudUploadSpeed(bytesPerSecond: nil), time: .system(), onMove: onMove, activity: activity.activity
         ).run()
     }
 

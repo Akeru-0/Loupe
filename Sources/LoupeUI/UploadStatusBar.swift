@@ -78,15 +78,19 @@ extension AppModel {
 /// Its own view, so that the sidebar's list isn't drawn again with every file that is uploaded.
 struct UploadStatusBar: View {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         if let summary = model.uploadSummary {
             HStack(spacing: 4) {
-                if let retry = summary.retry { RetryNowButton(wait: retry, action: model.scheduleUpload) }
+                if let retry = summary.retry { RetryNowButton(wait: retry, action: model.tryUploadNow) }
                 details(summary)
             }
             .padding(.horizontal, 12)
             .padding(.top, 8)
+            .contextMenu {
+                Button("Show Cloud Activity…") { openWindow(id: CloudActivityView.windowID) }
+            }
         }
     }
 

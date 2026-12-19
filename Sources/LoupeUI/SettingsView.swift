@@ -7,6 +7,7 @@ enum SettingsTab { case general, `import`, faces, cloud, sidebar, editing, shari
 
 public struct SettingsView: View {
     var model: AppModel
+    @Environment(\.openWindow) private var openWindow
     // `@State` is a macro in this SDK and its plugin ships only with Xcode, so the `State` values are spelled out.
     /// One entry per line; edits take effect on Apply, since they rescan the library.
     private let markers: State<String>
@@ -138,11 +139,11 @@ public struct SettingsView: View {
             if model.uploadFolder != nil {
                 if let summary = model.uploadSummary, let retry = summary.retry {
                     HStack {
-                        RetryNowButton(wait: retry, action: model.scheduleUpload)
+                        RetryNowButton(wait: retry, action: model.tryUploadNow)
                         Text(summary.text)
                             .monospacedDigit()
                         Spacer()
-                        Button("Try Now") { model.scheduleUpload() }
+                        Button("Try Now") { model.tryUploadNow() }
                     }
                 }
                 HStack {
@@ -152,10 +153,14 @@ public struct SettingsView: View {
                         .textSelection(.enabled)
                     Spacer()
                     if model.uploadRetryWait == nil {
-                        Button("Upload Now") { model.scheduleUpload() }
+                        Button("Upload Now") { model.tryUploadNow() }
                             .disabled(isUploading)
                     }
                 }
+            }
+            HStack {
+                Spacer()
+                Button("Show Cloud Activity…") { openWindow(id: CloudActivityView.windowID) }
             }
             Picker("Upload speed", selection: Binding(get: { model.uploadSpeed }, set: { model.setUploadSpeed($0) })) {
                 ForEach(AppModel.uploadSpeeds, id: \.self) { Text($0 == 0 ? "No limit" : "\($0) MB/s").tag($0) }

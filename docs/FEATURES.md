@@ -175,6 +175,8 @@ The **Search** field at the top of the sidebar narrows whatever you're looking a
 - Favorites-folder syncing
 - errors
 
+What the cloud upload, downloads and Free up space do, file by file, is in [Cloud Activity](#cloud-activity).
+
 ### Picking up where you left off
 
 Loupe remembers, for each library:
@@ -767,6 +769,28 @@ Loupe can show the photos your phone uploads to a cloud folder, without storing 
 - **Never included:** cloud upload, Duplicates, and the Favorites folder. **People** looks only at photos that have a
   preview already.
 
+### Cloud Activity
+
+A window that shows, line by line, what the cloud work is doing, as a terminal would. Open it with **Show Cloud
+Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at the bottom of the sidebar, or from the
+**Window** menu.
+
+- **Each line:** time, kind (UPLOAD, CONFIRM, DOWNLOAD, REMOVE, PUT BACK, MOVE, RETRY, NETWORK) and what happened, such
+  as `14:35:02  UPLOAD    Copied Trip/IMG_1.jpg (2.4 MB)`. Errors are red, warnings orange, success green.
+- **What it shows:** each backup pass's start and end with counts; each file copied, found there already, confirmed by
+  the cloud or made online-only; waits for the cloud, pauses and why; files that couldn't be uploaded; when the next try
+  comes, Try Now and Upload Now, going offline and coming back; each original downloaded or not, moved to the holding
+  folder, deleted after its 7 days or put back; each Free up space run, with why photos stayed, counted; copies moved in
+  the cloud to follow the library. The first refusal to make a copy online-only in a pass is shown; the others are
+  counted at its end.
+- **Paths** are relative to the library or the upload folder. Nothing in a file is ever shown.
+- **Follows the newest line** until you scroll up; **Jump to Latest** goes back. **Pause** holds the view still while
+  lines keep coming. The toolbar also has a filter, a choice of kind, **Clear**, **Copy All**, **Save…** (plain text) and
+  **Show Log File**.
+- **Kept:** the latest 5,000 lines while Loupe runs. They are also written to `~/Library/Logs/Loupe/cloud.log`; at 5 MB
+  it becomes `cloud.1.log`, and the one before goes. Clear empties the window, not the file.
+- The [Activity Log](#activity-log) keeps its short summaries.
+
 ---
 
 ## Settings
@@ -776,7 +800,7 @@ Loupe can show the photos your phone uploads to a cloud folder, without storing 
 | **General** | Library folder · edit markers · excluded folders (**Apply** rescans) |
 | **Import** | Apple Photos import · delete from card after import |
 | **Faces** | Recognition model · ONNX Runtime · Scan Now · group pets |
-| **Cloud** | Upload folder · Upload Now · Turn Off · upload speed · days originals stay · Free up space on this Mac · Put All Back · Download All Originals · connected folders (name, Show in Library) |
+| **Cloud** | Upload folder · Upload Now · Turn Off · Show Cloud Activity… · upload speed · days originals stay · Free up space on this Mac · Put All Back · Download All Originals · connected folders (name, Show in Library) |
 | **Sidebar** | Show or hide each sidebar item, connected folder, and the Media Types, Albums and Tags sections |
 | **Editing** | Default editor |
 | **Sharing** | Remove location when sharing · cloud folders (name, size, remove location) · Nextcloud (connect, folders for shared copies and private links, links) |
