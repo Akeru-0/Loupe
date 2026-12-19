@@ -41,11 +41,12 @@ import LoupeTestSupport
         let items = try sections.map { try $0.items(index: index, root: lib.root, settings: settings) }
         try #require(items.count == 5)
         #expect(items[1].isEmpty)  // plain 40x30 JPEGs: no videos, panoramas or RAW, so nothing is listed
-        // Utilities are always listed; no duplicate check has run, so Duplicates has no count.
-        #expect(items[2].map(\.title) == ["People", "Edited", "Duplicates", "Imports", "Hidden", "Recently Deleted"])
-        #expect(items[2].map(\.scope) == [.people, .edited, .duplicates, .imports, .hidden, .recentlyDeleted])
-        #expect(items[2].map(\.systemImage) == ["person.crop.square", "slider.horizontal.3", "square.on.square", "square.and.arrow.down", "eye.slash", "trash"])
-        #expect(items[2].map(\.badge) == [nil, nil, nil, nil, nil, nil])  // nobody found yet; no failed uploads
+        // Utilities are always listed, Not in an Album as it has photos; no duplicate check has run, so Duplicates has no
+        // count.
+        #expect(items[2].map(\.title) == ["People", "Edited", "Not in an Album", "Duplicates", "Imports", "Hidden", "Recently Deleted"])
+        #expect(items[2].map(\.scope) == [.people, .edited, .notInAlbum, .duplicates, .imports, .hidden, .recentlyDeleted])
+        #expect(items[2].map(\.systemImage) == ["person.crop.square", "slider.horizontal.3", "tray", "square.on.square", "square.and.arrow.down", "eye.slash", "trash"])
+        #expect(items[2].map(\.badge) == [nil, nil, nil, nil, nil, nil, nil])  // nobody found yet; no failed uploads
         #expect(items[2].allSatisfy { $0.dropTarget == nil })
 
         let library = items[0]
@@ -126,5 +127,88 @@ import LoupeTestSupport
         let items = try section.items(index: index, root: lib.root, settings: settings)
         #expect(items.map(\.scope) == [.people, .edited, .duplicates, .imports, .hidden, .recentlyDeleted])
         #expect(items.map(\.badge) == [nil, nil, 2, nil, nil, nil])
+    }
+
+    @Test func cloudViewsAreListedWhileTheyHavePhotos() async throws {
+        let lib = try TestLibrary()
+        let fm = FileManager.default
+        try lib.addJPEG("Trip/IMG_1.jpg")
+        try lib.addJPEG("Trip/IMG_2.jpg")
+        let settings = LibrarySettings(rootPath: lib.root.path)
+        let dbURL = fm.temporaryDirectory.appendingPathComponent("loupe-sidebar-\(UUID().uuidString).sqlite")
+        defer { for suffix in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: dbURL.path + suffix) } }
+        let index = try LibraryIndex(databaseURL: dbURL)
+        _ = try await LoupeIndex.Scanner(index: index, location: LocalFolderLocation(rootURL: lib.root), settings: settings)
+            .fullScan()
+        let section = UtilitiesSidebarSection()
+        func ids(_ context: SidebarContext) throws -> [String] {
+            try section.items(index: index, root: lib.root, settings: settings, context: context).map(\.id)
+        }
+        func item(_ id: String, _ context: SidebarContext) throws -> SidebarItem? {
+            try section.items(index: index, root: lib.root, settings: settings, context: context).first { $0.id == id }
+        }
+        let always = ["people", "edited", "duplicates", "imports", "hidden", "deleted"]
+        // Every photo is in an album, nothing is backed up, and upload is off.
+        #expect(try ids(SidebarContext()) == always)
+
+        // Upload on: none is backed up yet.
+        let backup = CloudBackup(folder: "/cloud")
+        #expect(try ids(SidebarContext(backup: backup)) == ["people", "edited", "not-backed-up"] + always.dropFirst(2))
+        let notBackedUp = try #require(try item("not-backed-up", SidebarContext(backup: backup)))
+        #expect(notBackedUp.scope == .notBackedUp(backup) && notBackedUp.badge == 2)
+        #expect(notBackedUp.title == "Not Backed Up" && notBackedUp.systemImage == "icloud.slash")
+
+        // One is confirmed, then both.
+        func confirm(_ path: String) throws {
+            try index.dbPool.write {
+                try $0.execute(sql: """
+                    INSERT INTO upload_state(folder, path, size, modified, uploadedAt, cloudPath, cloudSize, cloudModified, isOurs, confirmedAt)
+                    SELECT '/cloud', path, size, modified, 0, path, size, modified, 1, 1 FROM version WHERE path = ?
+                    """, arguments: [path])
+            }
+        }
+        try confirm("Trip/IMG_1.jpg")
+        #expect(try ids(SidebarContext(backup: backup)) == ["people", "edited", "backed-up", "not-backed-up"] + always.dropFirst(2))
+        #expect(try item("not-backed-up", SidebarContext(backup: backup))?.badge == 1)
+        let backedUp = try #require(try item("backed-up", SidebarContext(backup: backup)))
+        #expect(backedUp.scope == .backedUp(backup) && backedUp.badge == nil && backedUp.systemImage == "checkmark.icloud")
+        try confirm("Trip/IMG_2.jpg")
+        #expect(try ids(SidebarContext(backup: backup)) == ["people", "edited", "backed-up"] + always.dropFirst(2))
+
+        // Kept on This Mac only while Free up space is on, and only with such photos.
+        let keeping = KeepRule.Choices()
+        #expect(try ids(SidebarContext(keeping: keeping)) == always)
+        try await index.dbPool.write { try $0.execute(sql: "UPDATE photo SET keepLocal = 1 WHERE stem = 'IMG_1'") }
+        #expect(try ids(SidebarContext()) == always)
+        #expect(try ids(SidebarContext(keeping: keeping)) == ["people", "edited", "kept-local"] + always.dropFirst(2))
+        #expect(try item("kept-local", SidebarContext(keeping: keeping))?.scope == .keptOnThisMac(keeping))
+
+        // Only in Cloud, and Leaving Soon while its original waits in the holding folder.
+        try await index.dbPool.write { try $0.execute(sql: "UPDATE photo SET keepLocal = 0, cloudID = 'entry-1' WHERE stem = 'IMG_2'") }
+        #expect(try ids(SidebarContext()) == ["people", "edited", "cloud-only"] + always.dropFirst(2))
+        #expect(try ids(SidebarContext(leaving: ["entry-9"])) == ["people", "edited", "cloud-only"] + always.dropFirst(2))
+        let all = SidebarContext(backup: backup, keeping: keeping, leaving: ["entry-1"])
+        #expect(try ids(all) == ["people", "edited", "backed-up", "cloud-only", "kept-local", "leaving-soon"] + always.dropFirst(2))
+        #expect(try item("leaving-soon", all)?.scope == .leavingSoon(["entry-1"]))
+        #expect(try item("cloud-only", all)?.systemImage == "icloud")
+
+        // Loose at the top: Not in an Album, right after Edited.
+        try lib.addJPEG("IMG_3.jpg")
+        _ = try await LoupeIndex.Scanner(index: index, location: LocalFolderLocation(rootURL: lib.root), settings: settings)
+            .fullScan()
+        #expect(try ids(all).prefix(4) == ["people", "edited", "not-in-album", "backed-up"])
+        #expect(try ids(all).contains("not-backed-up"))
+    }
+
+    @Test func settingsListEveryBuiltInItem() {
+        let listed = Set(SidebarChoiceGroup.all.flatMap(\.items).map(\.id))
+        #expect(listed.count == SidebarChoiceGroup.all.flatMap(\.items).count)
+        #expect(!listed.contains("library"))
+        for id in ["favorites", "recent", "media:videos", "media:panoramas", "media:raw", "people", "edited", "not-in-album",
+                   "backed-up", "not-backed-up", "cloud-only", "kept-local", "leaving-soon", "duplicates", "imports", "hidden",
+                   "deleted", "upload-failed"] {
+            #expect(listed.contains(id), "\(id)")
+        }
+        #expect(SidebarChoiceGroup.all.filter(\.canHideAll).map(\.id) == ["mediaTypes", "albums", "tags"])
     }
 }

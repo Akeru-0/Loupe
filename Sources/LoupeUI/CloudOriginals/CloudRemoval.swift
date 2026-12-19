@@ -73,6 +73,7 @@ extension AppModel {
         if let data = try? JSONEncoder().encode(keepingByRoot) {
             preferences.set(String(decoding: data, as: UTF8.self), forKey: Self.keepingKey)
         }
+        refreshSidebar()  // Kept on This Mac
         if keeping.favorites && !before.favorites || keeping.edited && !before.edited {
             restartRemoval()  // what runs now must not go on by the old settings
             downloadWantedOriginals(retrying: true)
@@ -135,6 +136,7 @@ extension AppModel {
     func turnOnRemoval(cloudIsBackedUp: Bool) {
         guard cloudIsBackedUp, let uploadFolder, removalUnavailable == nil, !removesOriginals else { return }
         saveRemovalSetting(RemovalSetting(isOn: true, folder: uploadFolder.path))
+        refreshSidebar()  // Kept on This Mac
         log("Free up space on this Mac was turned on.")
         scheduleUpload()
     }
@@ -144,6 +146,7 @@ extension AppModel {
         guard let setting = removalSetting else { return }
         let wasOn = removesOriginals
         saveRemovalSetting(RemovalSetting(isOn: false, folder: setting.folder, problem: problem))
+        refreshSidebar()  // Kept on This Mac
         keepOnlyInCloud = []
         saveChosen()
         downloadWantedOriginals(retrying: false)  // the hidden settings no longer count
@@ -362,6 +365,14 @@ extension AppModel {
         let (first, last) = (day(holdingStatus.first), day(holdingStatus.last))
         return text + (first == last ? " This space is freed around \(first)." : " This space is freed between \(first) and \(last).")
             + " The 7 days only go by while this Mac is on."
+    }
+
+    /// For Leaving Soon's subtitle: when the originals that wait leave this Mac. Empty while none are deleted.
+    func leavingText(now: Date = Date()) -> String {
+        guard holdingStatus.files > 0, removesOriginals else { return "" }
+        func day(_ seconds: Double) -> String { now.addingTimeInterval(seconds).formatted(.dateTime.day().month(.wide)) }
+        let (first, last) = (day(holdingStatus.first), day(holdingStatus.last))
+        return first == last ? "Leaving around \(first)" : "Leaving between \(first) and \(last)"
     }
 
     static func text(_ report: RemovalReport, of wanted: Int, cloud: String) -> String {

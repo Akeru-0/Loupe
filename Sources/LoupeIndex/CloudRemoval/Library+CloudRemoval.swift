@@ -779,6 +779,11 @@ extension Library {
         }) ?? HoldingStatus()
     }
 
+    /// The cloud entries of the photos whose originals wait in the holding folder (Leaving Soon). Reads the disk.
+    public nonisolated func heldEntryIDs() -> [String] {
+        Set(holding.all().filter { !$0.present.isEmpty }.map(\.photo.entryID)).sorted()
+    }
+
     @concurrent private static func offActor<T: Sendable>(_ work: @Sendable () throws -> T) async throws -> T { try work() }
 
     private nonisolated func logRemoval(_ report: RemovalReport) {

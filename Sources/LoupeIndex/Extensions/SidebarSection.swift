@@ -32,6 +32,22 @@ public struct SidebarItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// What the sidebar needs to know beyond the library: how the app backs it up.
+public struct SidebarContext: Sendable {
+    /// Where the library is backed up; nil while cloud upload is off.
+    public var backup: CloudBackup?
+    /// What Free up space on this Mac keeps here; nil while it is off.
+    public var keeping: KeepRule.Choices?
+    /// The cloud entries of the photos whose originals wait in the holding folder.
+    public var leaving: [String]
+
+    public init(backup: CloudBackup? = nil, keeping: KeepRule.Choices? = nil, leaving: [String] = []) {
+        self.backup = backup
+        self.keeping = keeping
+        self.leaving = leaving
+    }
+}
+
 /// A group of sidebar items. `items` may read the disk and the index; the app calls it off the main thread.
 public protocol SidebarSection: Sendable {
     var id: String { get }
@@ -39,5 +55,12 @@ public protocol SidebarSection: Sendable {
     var title: String? { get }
     /// Sections are shown in ascending order.
     var order: Int { get }
-    func items(index: LibraryIndex, root: URL, settings: LibrarySettings) throws -> [SidebarItem]
+    func items(index: LibraryIndex, root: URL, settings: LibrarySettings, context: SidebarContext) throws -> [SidebarItem]
+}
+
+extension SidebarSection {
+    /// Without cloud upload.
+    public func items(index: LibraryIndex, root: URL, settings: LibrarySettings) throws -> [SidebarItem] {
+        try items(index: index, root: root, settings: settings, context: SidebarContext())
+    }
 }

@@ -1,15 +1,18 @@
 import Foundation
+import LoupeFeatures
 import LoupeIndex
 
 /// The sidebar's arrangement: items pinned into a Pinned section (which appears with the first pin), the order of the
 /// sections and of the items in each section or album group (all changed by dragging), and icons chosen for albums.
-/// Pins, item order and icons are kept per library root, the section order for all libraries.
+/// Pins, item order and icons are kept per library root, the section order and the items hidden in Settings ▸ Sidebar for
+/// all libraries.
 extension AppModel {
     static let pinnedPrefix = "pin:"
     private static let pinnedKey = "sidebar.pinned"
     private static let sectionOrderKey = "sidebar.sectionOrder"
     private static let itemOrderKey = "sidebar.itemOrder"
     private static let iconsKey = "sidebar.icons"
+    private static let hiddenKey = "sidebar.hidden"
 
     /// Icons offered for albums and groups (the default is the album's or group's own).
     static let albumIcons: [(name: String, symbol: String)] = [
@@ -165,6 +168,48 @@ extension AppModel {
         sectionOrder = load([String].self, forKey: Self.sectionOrderKey) ?? []
         itemOrderByRoot = load([String: [String: [String]]].self, forKey: Self.itemOrderKey) ?? [:]
         iconsByRoot = load([String: [String: String]].self, forKey: Self.iconsKey) ?? [:]
+        hiddenSidebarIDs = load(Set<String>.self, forKey: Self.hiddenKey) ?? []
+    }
+
+    // MARK: - Settings ▸ Sidebar
+
+    func isShownInSidebar(_ id: String) -> Bool { !hiddenSidebarIDs.contains(id) }
+
+    /// Whether Settings ▸ Sidebar lists the item, so its menu can hide it.
+    func canHideFromSidebar(_ item: SidebarItem) -> Bool {
+        let id = Self.originalID(item.id)
+        return id.hasPrefix("connected:") || SidebarChoiceGroup.all.contains { $0.items.contains { $0.id == id } }
+    }
+
+    /// What Settings ▸ Sidebar lists: the built-in items, with the connected folders first under Utilities.
+    var sidebarChoiceGroups: [SidebarChoiceGroup] {
+        let connected = connectedFolders.map {
+            SidebarChoice(id: "connected:\($0.id)", title: $0.folder.name, systemImage: $0.folder.symbol)
+        }
+        return SidebarChoiceGroup.all.map { group in
+            var group = group
+            if group.id == "utilities" { group.items = connected + group.items }
+            return group
+        }
+    }
+
+    /// Shows or hides an item (`SidebarChoice.id`) or a whole section (`SidebarChoiceGroup.sectionID`). If what is
+    /// selected goes, Library is.
+    func setShownInSidebar(_ id: String, _ shown: Bool) {
+        if shown { hiddenSidebarIDs.remove(id) } else { hiddenSidebarIDs.insert(id) }
+        save(hiddenSidebarIDs.sorted(), forKey: Self.hiddenKey)
+        guard !shown, let selected = selectedItemID.map(Self.originalID) else { return }
+        let section = sidebar.first { SidebarChoiceGroup.sectionID($0.id) == id }
+        func contains(_ items: [SidebarItem]) -> Bool { items.contains { $0.id == selected || contains($0.children) } }
+        if selected == id || section.map({ contains($0.items) }) == true { selectedItemID = "library" }
+    }
+
+    /// The groups without what Settings ▸ Sidebar hides: whole sections, and items at their top level.
+    static func visible(_ groups: [SidebarGroup], hiding hidden: Set<String>) -> [SidebarGroup] {
+        guard !hidden.isEmpty else { return groups }
+        return groups.filter { !hidden.contains(SidebarChoiceGroup.sectionID($0.id)) }.map {
+            SidebarGroup(id: $0.id, title: $0.title, items: $0.items.filter { !hidden.contains($0.id) })
+        }
     }
 
     private func setPinned(_ ids: [String]) {

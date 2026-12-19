@@ -46,6 +46,10 @@ import LoupeIndex
             menu.addItem(ClosureMenuItem("Retry Upload") { model.scheduleUpload() })
             menu.addItem(.separator())
         }
+        if case .leavingSoon = model.query.scope {  // as Download Original: from the holding folder, without a download
+            menu.addItem(ClosureMenuItem("Put Back") { model.downloadOriginals(ids) })
+            menu.addItem(.separator())
+        }
         menu.addItem(ClosureMenuItem("Get Info") { model.showsInfo = true })
         menu.addItem(.separator())
         if let share {

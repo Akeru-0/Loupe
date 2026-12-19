@@ -98,6 +98,26 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         await model.library?.stop()
     }
 
+    /// Utilities ▸ Not Backed Up comes and goes with the upload folder; Settings ▸ Sidebar can hide it.
+    @Test func notBackedUpFollowsTheUploadFolder() async throws {
+        let model = try await openModel(retry: .seconds(60))
+        func notBackedUp() -> SidebarItem? { model.sidebarGroups.flatMap(\.items).first { $0.id == "not-backed-up" } }
+        try await wait { !model.sidebar.isEmpty }
+        #expect(notBackedUp() == nil)
+        model.setUploadFolder(cloud)
+        try await wait { notBackedUp() != nil }
+        let backup = CloudBackup(folder: CloudUploader.recordedPath(of: cloud))
+        #expect(notBackedUp()?.badge == 1 && notBackedUp()?.scope == .notBackedUp(backup))
+        model.selectedItemID = "not-backed-up"
+        try await wait { model.query.scope == .notBackedUp(backup) }
+        model.setShownInSidebar("not-backed-up", false)
+        #expect(notBackedUp() == nil && model.selectedItemID == "library")
+        model.setShownInSidebar("not-backed-up", true)
+        model.setUploadFolder(nil)
+        try await wait { model.sidebar.flatMap(\.items).allSatisfy { $0.id != "not-backed-up" } }
+        await model.library?.stop()
+    }
+
     @Test func theSpeedLimitIsSavedForAllLibraries() throws {
         let preferences = MemoryPreferences()
         func makeModel(_ root: String) -> AppModel {

@@ -151,7 +151,7 @@ public struct SidebarGroup: Identifiable, Sendable {
     /// Remove older photos automatically, per library root; off unless turned on.
     var removesOldByRoot: [String: Bool] = [:]
     var removalUnavailable: String?
-    var holdingStatus = HoldingStatus()
+    var holdingStatus = HoldingStatus() { didSet { if holdingStatus != oldValue { refreshSidebar() } } }  // Leaving Soon
     @ObservationIgnored var isFreeingSpace = false
     @ObservationIgnored var hasMoreToRemove = false
     @ObservationIgnored var lastRemoval = Date.distantPast
@@ -246,6 +246,8 @@ public struct SidebarGroup: Identifiable, Sendable {
     /// icons chosen for albums (by item id).
     var itemOrderByRoot: [String: [String: [String]]] = [:]
     var iconsByRoot: [String: [String: String]] = [:]
+    /// Sidebar items and sections hidden in Settings ▸ Sidebar, for all libraries (SidebarArrangement.swift).
+    var hiddenSidebarIDs: Set<String> = []
     /// The sidebar row (by its id) showing the icon picker.
     var iconPickerItemID: String?
     /// The section header being dragged in the sidebar, while it is.
@@ -632,14 +634,18 @@ public struct SidebarGroup: Identifiable, Sendable {
         }
         let sections = registry.sidebarSections.sorted { $0.order < $1.order }
         let index = library.index, root = library.location.rootURL, settings = effectiveSettings
+        let upload = uploadFolder, covering = coveringFolders, keeping = removesOriginals ? keeping : nil
         let gen = generation
         sidebarTask = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
+                let context = SidebarContext(
+                    backup: upload.map { CloudBackup(folder: CloudUploader.recordedPath(of: $0), covering: covering) },
+                    keeping: keeping, leaving: library.heldEntryIDs())
                 var groups: [SidebarGroup] = []
                 var errors: [String] = []
                 for section in sections {
                     do {
-                        let items = try section.items(index: index, root: root, settings: settings)
+                        let items = try section.items(index: index, root: root, settings: settings, context: context)
                         groups.append(SidebarGroup(id: section.id, title: section.title, items: items))
                     } catch {
                         errors.append("Sidebar \(section.title ?? section.id): \(error.localizedDescription)")
@@ -693,7 +699,7 @@ public struct SidebarGroup: Identifiable, Sendable {
         } + drives.map {
             SidebarItem(id: Self.driveItemID($0), title: $0.name, systemImage: "externaldrive", scope: .all)
         }
-        var groups = sidebar
+        var groups = Self.visible(sidebar, hiding: hiddenSidebarIDs)
         if !devices.isEmpty {
             let at = groups.first?.title == nil ? 1 : 0
             groups.insert(SidebarGroup(id: "devices", title: "Devices", items: devices), at: min(at, groups.count))

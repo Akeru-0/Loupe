@@ -105,6 +105,18 @@ import LoupeXMP
         #expect(e.bytes("Trip/IMG_1.jpg") == data && e.provider.downloads == ["IMG_1.jpg"])
     }
 
+    @Test func leavingSoonShowsWhatWaitsInTheHoldingFolder() async throws {
+        let (e, _) = try await env()
+        #expect(e.library.heldEntryIDs().isEmpty)
+        #expect(await e.remove().photos == 1)
+        let entries = e.library.heldEntryIDs()
+        #expect(entries.count == 1)
+        #expect(try e.index.sections(for: PhotoQuery(scope: .leavingSoon(entries))).flatMap(\.photoIDs) == [e.id("Trip/IMG_1")])
+        e.uptime.pass(days: 7.1)
+        #expect(await e.remove().deletedFiles == 1)
+        #expect(e.library.heldEntryIDs().isEmpty)  // gone for good: only in the cloud now
+    }
+
     @Test func putAllBackReturnsEverythingWhereItBelongsNow() async throws {
         let e = try await RemovalEnv()
         let a = try Data(contentsOf: e.lib.addJPEG("A/IMG_1.jpg"))

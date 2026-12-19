@@ -100,12 +100,14 @@ public struct RootView: View {
         }
     }
 
-    /// "251 Photos · September 2026" under the title; nothing while the viewer, a card's import or Duplicates shows.
+    /// "251 Photos · September 2026" under the title (in Leaving Soon, also when they leave); nothing while the viewer, a card's import or Duplicates shows.
     private var subtitle: String {
         guard model.viewerPhotoID == nil, model.importModel == nil, model.query.scope != .duplicates, !model.isLocked,
             !(model.selectedItemID?.hasPrefix("drive:") ?? false)
         else { return "" }
-        return photosSubtitle(count: model.photoCount, months: model.visibleMonths)
+        let photos = photosSubtitle(count: model.photoCount, months: model.visibleMonths)
+        guard case .leavingSoon = model.query.scope, !photos.isEmpty, !model.leavingText().isEmpty else { return photos }
+        return photos + " · " + model.leavingText()
     }
 
     private func updateToolbarLayout() {

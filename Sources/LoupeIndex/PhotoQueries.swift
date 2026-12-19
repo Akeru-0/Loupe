@@ -211,7 +211,24 @@ extension LibraryIndex {
         case .all, .recentlyAdded, .mediaType, .edited, .people, .faceGroup, .smartAlbum: inTimeline
         case .favorites, .tag, .album, .hidden: "(p.connectedFolder IS NULL OR p.isInLibrary = 0)"
         case .connectedFolder: "p.connectedFolder IS NOT NULL"
-        case .folder, .folderTree, .unsorted, .duplicates, .imports, .recentlyDeleted, .unableToUpload: "p.connectedFolder IS NULL"
+        case .folder, .folderTree, .unsorted, .duplicates, .imports, .recentlyDeleted, .unableToUpload, .notInAlbum, .backedUp,
+            .notBackedUp, .onlyInCloud, .keptOnThisMac, .leavingSoon: "p.connectedFolder IS NULL"
+        }
+    }
+
+    /// Backed Up, as the grid's filled cloud says (`cloudStates`): originals only in the cloud, or every file confirmed in the
+    /// upload folder as it is now, or found in a connected cloud folder. Arguments: the folder, the connected folders' ids.
+    private static let isBackedUp = """
+        (p.cloudID IS NOT NULL OR (EXISTS (SELECT 1 FROM version v WHERE v.photoId = p.id) \
+        AND NOT EXISTS (SELECT 1 FROM version v LEFT JOIN upload_state u ON u.folder = ? AND u.path = v.path \
+        WHERE v.photoId = p.id AND NOT (IFNULL(\(isInCloud), 0) OR \(isCoveredByConnected)))))
+        """
+
+    /// How many photos a scope has.
+    public func photoCount(in scope: PhotoQuery.Scope) throws -> Int {
+        try dbPool.read { db in
+            let (sql, args) = Self.conditions(PhotoQuery(scope: scope), now: .now)
+            return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM photo p WHERE \(sql)", arguments: StatementArguments(args)) ?? 0
         }
     }
 
@@ -268,6 +285,29 @@ extension LibraryIndex {
             clauses.append("p.lastEditedAt IS NOT NULL")
         case .duplicates:
             clauses.append("EXISTS (SELECT 1 FROM duplicate_member d WHERE d.photoId = p.id)")
+        case .notInAlbum:
+            let photos = LibrarySettings.photosFolderName
+            clauses.append("(p.folderPath = '' OR p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\')")
+            args.append(contentsOf: [photos, escapeLike(photos) + "/%"])
+        case .backedUp(let backup):
+            clauses.append(isBackedUp)
+            args.append(contentsOf: [backup.folder, jsonList(backup.covering)])
+        case .notBackedUp(let backup):
+            clauses.append("NOT " + isBackedUp)
+            args.append(contentsOf: [backup.folder, jsonList(backup.covering)])
+        case .onlyInCloud:
+            clauses.append("p.cloudID IS NOT NULL")
+        case .keptOnThisMac(let keeping):
+            var kept = ["p.keepLocal = 1"]
+            if keeping.favorites { kept.append("p.isFavorite = 1") }
+            if keeping.edited {
+                kept.append("p.hasLightCraftEdits = 1")
+                kept.append("EXISTS (SELECT 1 FROM version e WHERE e.photoId = p.id AND e.kind = '\(VersionKind.edit.rawValue)')")
+            }
+            clauses.append("(" + kept.joined(separator: " OR ") + ")")
+        case .leavingSoon(let entries):
+            clauses.append("p.cloudID IN (SELECT value FROM json_each(?))")
+            args.append(jsonList(entries))
         case .folderTree(let path):
             let key = path.precomposedStringWithCanonicalMapping
             clauses.append("(p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\')")

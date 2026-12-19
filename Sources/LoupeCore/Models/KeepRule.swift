@@ -53,7 +53,7 @@ public enum KeepRule {
 
     /// What always stays, as chosen for a library in Settings ▸ Cloud. Both are on unless the user turns one off. Off, such
     /// photos are treated like any other; marks, Recently Deleted and every check still count.
-    public struct Choices: Codable, Equatable, Sendable {
+    public struct Choices: Codable, Hashable, Sendable {
         public var favorites: Bool
         /// Photos with LightCraft edits or an edited version (`IMG_1-edited.jpg`).
         public var edited: Bool

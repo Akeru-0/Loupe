@@ -195,6 +195,7 @@ extension AppModel {
     /// Not `Library.didChange`, which would start the next pass.
     private func refreshCloudBadges() {
         lastBadgeRefresh = Date()
+        refreshSidebar()  // Backed Up and Not Backed Up
         NotificationCenter.default.post(name: Library.cloudStateDidChange, object: library)
     }
 

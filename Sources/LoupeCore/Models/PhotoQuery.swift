@@ -5,6 +5,18 @@ public enum MediaType: Hashable, Sendable, CaseIterable {
     case videos, panoramas, raw
 }
 
+/// Where the library is backed up: the upload folder's real path, and the connected cloud folders (by id) whose files count
+/// as copies in the cloud.
+public struct CloudBackup: Hashable, Sendable {
+    public var folder: String
+    public var covering: [String]
+
+    public init(folder: String, covering: [String] = []) {
+        self.folder = folder
+        self.covering = covering
+    }
+}
+
 /// What the grid shows: a scope, filters, a sort and a date grouping. Pure value; the index turns it into SQL.
 public struct PhotoQuery: Hashable, Sendable {
     public enum Scope: Hashable, Sendable {
@@ -40,6 +52,19 @@ public struct PhotoQuery: Hashable, Sendable {
         case smartAlbum(SmartAlbum)
         /// The photos of a connected cloud folder, by its id.
         case connectedFolder(String)
+        /// Photos loose at the top of the library or in the Photos folder imports go to (or below it): in no album.
+        case notInAlbum
+        /// Photos whose every file the cloud has in the upload folder (or a connected cloud folder), or whose originals are
+        /// only in the cloud.
+        case backedUp(CloudBackup)
+        /// The library's other photos.
+        case notBackedUp(CloudBackup)
+        /// Photos whose originals aren't on this Mac.
+        case onlyInCloud
+        /// Photos Free up space leaves here: marked Keep on This Mac, and favorites and edited photos as chosen.
+        case keptOnThisMac(KeepRule.Choices)
+        /// Photos whose originals wait in the holding folder, by their entries in the cloud manifest.
+        case leavingSoon([String])
     }
     public enum KindFilter: String, Codable, Hashable, Sendable {
         case any, hasRaw, withoutRaw, videos, lightCraftEdited

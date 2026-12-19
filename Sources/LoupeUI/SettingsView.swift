@@ -3,7 +3,7 @@ import LoupeCore
 import LoupeFeatures
 import SwiftUI
 
-enum SettingsTab { case general, `import`, faces, cloud, editing, sharing, updates }
+enum SettingsTab { case general, `import`, faces, cloud, sidebar, editing, sharing, updates }
 
 public struct SettingsView: View {
     var model: AppModel
@@ -41,6 +41,7 @@ public struct SettingsView: View {
                     ConnectedFoldersSection(model: model)
                 }
             }
+            Tab("Sidebar", systemImage: "sidebar.left", value: SettingsTab.sidebar) { page { SidebarSettingsSection(model: model) } }
             Tab("Editing", systemImage: "pencil", value: SettingsTab.editing) { page { editingSection } }
             Tab("Sharing", systemImage: "square.and.arrow.up", value: SettingsTab.sharing) { page { sharingSection } }
             Tab("Updates", systemImage: "arrow.down.circle", value: SettingsTab.updates) { page { UpdatesSection(model: model) } }

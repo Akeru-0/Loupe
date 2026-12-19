@@ -138,4 +138,57 @@ private final class MemoryPreferences: PreferenceStore, @unchecked Sendable {
         model.goBack()
         #expect(model.viewerPhotoID == nil && model.selectedItemID == "recent")
     }
+
+    @Test func hiddenItemsAndSectionsLeaveTheSidebarAndStayHidden() {
+        let preferences = MemoryPreferences()
+        let model = makeModel(preferences)
+        #expect(model.isShownInSidebar("favorites") && model.isShownInSidebar("section:tags"))  // everything shows at first
+        let item = { (id: String) in SidebarItem(id: id, title: id, systemImage: "tag", scope: .all) }
+        let groups = [
+            group("library", [item("library"), item("favorites"), item("recent")]),
+            group("utilities", [item("people"), item("connected:c1"), item("not-backed-up")]),
+            group("albums", [album("Trip")]),
+            group("tags", [item("tag:Sea")]),
+        ]
+        #expect(AppModel.visible(groups, hiding: []).map(\.items.count) == [3, 3, 1, 1])
+
+        model.setShownInSidebar("favorites", false)
+        model.setShownInSidebar("connected:c1", false)
+        model.setShownInSidebar("not-backed-up", false)
+        model.setShownInSidebar("section:tags", false)
+        let shown = AppModel.visible(groups, hiding: model.hiddenSidebarIDs)
+        #expect(shown.map(\.id) == ["library", "utilities", "albums"])
+        #expect(shown.flatMap(\.items).map(\.id) == ["library", "recent", "people", "folder:Trip"])
+
+        // Kept for all libraries, in the preferences.
+        let again = makeModel(preferences)
+        #expect(again.hiddenSidebarIDs == ["favorites", "connected:c1", "not-backed-up", "section:tags"])
+        again.setShownInSidebar("favorites", true)
+        #expect(makeModel(preferences).isShownInSidebar("favorites"))
+    }
+
+    @Test func hidingTheSelectedItemSelectsLibrary() {
+        let model = makeModel()
+        model.selectedItemID = "not-in-album"
+        model.setShownInSidebar("people", false)  // another one: the selection stays
+        #expect(model.selectedItemID == "not-in-album")
+        model.setShownInSidebar("not-in-album", false)
+        #expect(model.selectedItemID == "library")
+
+        model.selectedItemID = "pin:favorites"  // its pinned copy goes too
+        model.setShownInSidebar("favorites", false)
+        #expect(model.selectedItemID == "library")
+    }
+
+    @Test func settingsListTheConnectedFoldersUnderUtilities() {
+        let model = makeModel()
+        let utilities = model.sidebarChoiceGroups.first { $0.id == "utilities" }
+        #expect(utilities?.items.first?.id == "people")
+        #expect(model.sidebarChoiceGroups.map(\.id) == ["library", "mediaTypes", "utilities", "albums", "tags"])
+        let people = SidebarItem(id: "people", title: "People", systemImage: "person", scope: .people)
+        #expect(model.canHideFromSidebar(people))
+        #expect(model.canHideFromSidebar(SidebarItem(id: "pin:connected:c1", title: "iPhone", systemImage: "iphone", scope: .connectedFolder("c1"))))
+        #expect(!model.canHideFromSidebar(SidebarItem(id: "library", title: "Library", systemImage: "photo", scope: .all)))
+        #expect(!model.canHideFromSidebar(album("Trip")))
+    }
 }

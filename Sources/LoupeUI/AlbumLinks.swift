@@ -10,7 +10,8 @@ extension AppModel {
         switch scope {
         case .all, .favorites, .recentlyAdded, .edited, .album, .tag, .folder, .folderTree, .unsorted, .mediaType,
             .smartAlbum: true
-        case .hidden, .recentlyDeleted, .duplicates, .people, .faceGroup, .unableToUpload, .imports, .connectedFolder: false
+        case .hidden, .recentlyDeleted, .duplicates, .people, .faceGroup, .unableToUpload, .imports, .connectedFolder, .notInAlbum,
+            .backedUp, .notBackedUp, .onlyInCloud, .keptOnThisMac, .leavingSoon: false
         }
     }
 

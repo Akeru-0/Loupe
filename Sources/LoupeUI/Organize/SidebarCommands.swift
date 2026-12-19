@@ -136,7 +136,7 @@ struct OrganizeError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// The sidebar's context menu for one item: Pin / Unpin; Change Icon… on albums, groups and smart albums; Icon ▸ on
+/// The sidebar's context menu for one item: Pin / Unpin; Hide from Sidebar on the items Settings ▸ Sidebar lists; Change Icon… on albums, groups and smart albums; Icon ▸ on
 /// connected folders; Nextcloud Link; Edit and
 /// Delete Smart Album… on smart albums; New Album… (inside it on groups and albums) and New Smart Album… on
 /// every item but devices; Rename… on albums and groups, Delete Album… on albums.
@@ -150,6 +150,9 @@ struct SidebarItemMenu: View {
         }
         if model.canPin(item) {
             Button(model.isPinned(item) ? "Unpin" : "Pin") { model.togglePin(item) }
+        }
+        if model.canHideFromSidebar(item) {
+            Button("Hide from Sidebar") { model.setShownInSidebar(AppModel.originalID(item.id), false) }
         }
         if model.canChangeIcon(item) {
             Button("Change Icon…") { model.iconPickerItemID = item.id }  // the row shows the picker

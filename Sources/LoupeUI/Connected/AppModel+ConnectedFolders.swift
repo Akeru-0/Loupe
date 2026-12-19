@@ -101,7 +101,9 @@ extension AppModel {
             loaded.append(ConnectedFolderStatus(folder: folder, state: await library.connectedFolderState(folder.id)))
         }
         guard self.library === library else { return }
+        let covering = coveringFolders
         connectedFolders = loaded
+        if coveringFolders != covering { refreshSidebar() }  // Backed Up counts their files
         let paths = loaded.map(\.folder.path), root = effectiveSettings.rootPath
         guard connectedPathsByRoot[root] ?? [] != paths else { return }
         connectedPathsByRoot[root] = paths.isEmpty ? nil : paths

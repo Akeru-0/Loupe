@@ -93,6 +93,19 @@ How Loupe treats your files:
 - Your [connected folders](#connected-folders) first, each with its icon.
 - **People**: faces and pets Loupe has recognised.
 - **Edited**: every edited photo, newest edit first.
+- **Not in an Album**: photos loose at the top of the library or in the `Photos` folder imports go to (also its
+  subfolders, such as `Photos/2026`).
+- **Backed Up**: photos whose every file the cloud has confirmed in the [upload folder](#cloud-upload), as it is now (or
+  that a [connected folder](#connected-folders) has), and photos whose originals are only in the cloud. The same photos the
+  filled cloud marks in the grid. Only while cloud upload is on.
+- **Not Backed Up**, with their number: the library's other photos, only while cloud upload is on. Photos under Unable to
+  Upload are here too. A NAS or plain folder can't confirm uploads, so its photos stay here.
+- **Only in Cloud**: photos whose originals aren't on this Mac (see [Originals in the cloud](#originals-in-the-cloud)).
+- **Kept on This Mac**: photos [Free up space](#free-up-space-on-this-mac) leaves here: marked Keep on This Mac, and
+  favorites and edited photos while Keep favorites / Keep edited photos on this Mac are on. Only while Free up space is on.
+- **Leaving Soon**: photos whose originals wait in the 7-day holding folder. The title bar says when they leave;
+  right-click **Put Back** brings the chosen ones back, as Download Original does.
+- These views show only your library's own photos, none in Recently Deleted or Hidden, and appear only when they have photos.
 - **Duplicates**: identical copies of the same photo.
 - **Imports**: what you imported from cards, grouped by day.
 - **Hidden** and **Recently Deleted**: both locked behind Touch ID or your password.
@@ -112,6 +125,10 @@ How Loupe treats your files:
 - Right-click an album, tag, media type, Library, Favorites, Recently Added or Edited and choose
   **Nextcloud Link** to share all of it (see [Nextcloud links](#nextcloud-links)).
 - Sections with nothing in them are hidden (except Albums).
+- **Settings ▸ Sidebar** shows or hides Favorites, Recently Added, each media type, each Utilities item and each
+  connected folder, and the Media Types, Albums and Tags sections as a whole, for all libraries. Library always shows.
+  Everything shows until you hide it, and an item without photos stays hidden anyway. Right-click one of these items and
+  choose **Hide from Sidebar** to do the same. Hiding the item you are on goes back to Library.
 
 **At the bottom**
 - The number of photos, and above it how the [cloud upload](#cloud-upload) is doing, if it is on: how far it is, whether
@@ -692,6 +709,7 @@ Below it, while it is on, each library has:
   **Download Original** puts them back from there without a download. After 7 days Loupe checks the cloud again and deletes
   them, or puts them back if anything is wrong. Space is freed only then, also when it is low. Only time while this Mac is on
   counts.
+- **Utilities ▸ Leaving Soon** lists the photos that wait, and **Put Back** (right-click) returns the chosen ones.
 - **Put All Back** in Settings returns everything that waits. It also works by hand: `README.txt` in the folder says how.
 - **Keep Only in Cloud** (right-click) does the same for the photos you choose, however new they are, and takes back Keep on
   This Mac for them. It is greyed out when none of the chosen photos could go, and its tooltip says what to change in
@@ -754,6 +772,7 @@ Loupe can show the photos your phone uploads to a cloud folder, without storing 
 | **Import** | Apple Photos import · delete from card after import |
 | **Faces** | Recognition model · ONNX Runtime · Scan Now · group pets |
 | **Cloud** | Upload folder · Upload Now · Turn Off · upload speed · days originals stay · Free up space on this Mac · Put All Back · Download All Originals · connected folders (name, Show in Library) |
+| **Sidebar** | Show or hide each sidebar item, connected folder, and the Media Types, Albums and Tags sections |
 | **Editing** | Default editor |
 | **Sharing** | Remove location when sharing · cloud folders (name, size, remove location) · Nextcloud (connect, folders for shared copies and private links, links) |
 | **Updates** | Check automatically · Check Now |
