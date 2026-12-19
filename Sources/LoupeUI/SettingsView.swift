@@ -136,14 +136,25 @@ public struct SettingsView: View {
                 }
             }
             if model.uploadFolder != nil {
+                if let summary = model.uploadSummary, let retry = summary.retry {
+                    HStack {
+                        RetryNowButton(wait: retry, action: model.scheduleUpload)
+                        Text(summary.text)
+                            .monospacedDigit()
+                        Spacer()
+                        Button("Try Now") { model.scheduleUpload() }
+                    }
+                }
                 HStack {
                     Text(model.uploadStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                     Spacer()
-                    Button("Upload Now") { model.scheduleUpload() }
-                        .disabled(isUploading)
+                    if model.uploadRetryWait == nil {
+                        Button("Upload Now") { model.scheduleUpload() }
+                            .disabled(isUploading)
+                    }
                 }
             }
             Picker("Upload speed", selection: Binding(get: { model.uploadSpeed }, set: { model.setUploadSpeed($0) })) {

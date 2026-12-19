@@ -16,11 +16,25 @@ struct CloudUploadSummary: Equatable {
     var bar: Bar?
     /// Some files are listed under Unable to Upload.
     var hasFailures = false
+    /// The wait for the next try, shown as a ring that fills up; it takes the symbol's place.
+    var retry: DateInterval?
 }
 
 extension CloudUploadStatus {
-    /// Nil when there is nothing to say.
-    func summary(cloud: String) -> CloudUploadSummary? {
+    /// Nil when there is nothing to say. `retry` is the wait for the next try; while one waits and the Mac is offline,
+    /// that is the reason given, unless disk space is low.
+    func summary(cloud: String, retry: DateInterval? = nil, isOffline: Bool = false) -> CloudUploadSummary? {
+        guard var summary = summaryNow(cloud: cloud) else { return nil }
+        guard let retry else { return summary }
+        let diskIsLow = if case .finished(let report, _) = self { report.paused == .lowDiskSpace } else { false }
+        if isOffline, !diskIsLow { summary.text = "Offline" }
+        summary.text += " · trying again at \(retry.end.formatted(date: .omitted, time: .shortened))"
+        summary.symbol = nil
+        summary.retry = retry
+        return summary
+    }
+
+    private func summaryNow(cloud: String) -> CloudUploadSummary? {
         switch self {
         case .off: return nil
         case .running(let progress):
@@ -46,7 +60,9 @@ extension CloudUploadStatus {
 }
 
 extension AppModel {
-    var uploadSummary: CloudUploadSummary? { uploadFolder == nil ? nil : uploadStatus.summary(cloud: cloudName) }
+    var uploadSummary: CloudUploadSummary? {
+        uploadFolder == nil ? nil : uploadStatus.summary(cloud: cloudName, retry: uploadRetryWait, isOffline: isOffline)
+    }
 
     /// Unable to Upload if files failed, or else Settings ▸ Cloud.
     func showUploadDetails() {
@@ -65,43 +81,80 @@ struct UploadStatusBar: View {
 
     var body: some View {
         if let summary = model.uploadSummary {
-            Button(action: model.showUploadDetails) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        if let symbol = summary.symbol {
-                            Image(systemName: symbol)
-                                .foregroundStyle(symbol == CloudUploadSummary.warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                        }
-                        Text(summary.text)
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .font(.caption)
-                    if let bar = summary.bar {
-                        Group {
-                            switch bar {
-                            case .indeterminate: ProgressView()
-                            case .fraction(let done): ProgressView(value: done)
-                            }
-                        }
-                        .progressViewStyle(.linear)
-                        .controlSize(.mini)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                if let retry = summary.retry { RetryNowButton(wait: retry, action: model.scheduleUpload) }
+                details(summary)
             }
-            .buttonStyle(.plain)
             .padding(.horizontal, 12)
             .padding(.top, 8)
-            .help(model.uploadStatusText)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel("Cloud upload")
-            .accessibilityValue(model.uploadStatusText)
-            .accessibilityAction { model.showUploadDetails() }
         }
+    }
+
+    private func details(_ summary: CloudUploadSummary) -> some View {
+        Button(action: model.showUploadDetails) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    if let symbol = summary.symbol {
+                        Image(systemName: symbol)
+                            .foregroundStyle(symbol == CloudUploadSummary.warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    }
+                    Text(summary.text)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .font(.caption)
+                if let bar = summary.bar {
+                    Group {
+                        switch bar {
+                        case .indeterminate: ProgressView()
+                        case .fraction(let done): ProgressView(value: done)
+                        }
+                    }
+                    .progressViewStyle(.linear)
+                    .controlSize(.mini)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(model.uploadStatusText)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("Cloud upload")
+        .accessibilityValue(model.uploadStatusText)
+        .accessibilityAction { model.showUploadDetails() }
+    }
+}
+
+/// Try Now, drawn as a ring that fills up as the wait for the next try passes. For the sidebar and Settings ▸ Cloud.
+struct RetryNowButton: View {
+    let wait: DateInterval
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            // Only the ring is drawn again as time passes.
+            TimelineView(.periodic(from: wait.start, by: 1)) { context in
+                let passed = wait.duration > 0 ? context.date.timeIntervalSince(wait.start) / wait.duration : 1
+                ZStack {
+                    Circle().stroke(.quaternary, lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: min(max(passed, 0), 1))
+                        .stroke(.orange, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(width: 14, height: 14)
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Try Now")
+        .accessibilityLabel("Try Now")
     }
 }

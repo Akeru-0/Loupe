@@ -26,10 +26,10 @@ enum CloudUploadStatus: Equatable {
             switch report.paused {
             case .lowDiskSpace:
                 text = "Paused: low disk space. Loupe keeps 10 GB free. Free up some space; Loupe "
-                    + "tries again in 15 minutes, or choose Upload Now."
+                    + "tries again in 15 minutes, or choose Try Now."
             case .noConfirmation:
                 text = "Paused: \(cloud) isn't confirming uploads. Check that its app is running and online, and that "
-                    + "the cloud isn't full. Loupe tries again in 15 minutes, or choose Upload Now."
+                    + "the cloud isn't full. Loupe tries again in 15 minutes, or choose Try Now."
             case nil: text = report.failed == 0 ? "Up to date" : ""
             }
             if report.failed > 0 {
@@ -115,6 +115,7 @@ extension AppModel {
             speed: uploadSpeedLimit, covering: Set(coveringFolders))
         uploadRetry?.cancel()
         uploadRetry = nil
+        uploadRetryWait = nil
         uploadStatus = .running(CloudUploadProgress(done: 0, total: 0))
         uploadAwake.isWanted = true
         if uploadLastProgress == nil { uploadLastProgress = Date() }
@@ -152,7 +153,7 @@ extension AppModel {
             case .failure(let error) where error is CancellationError: uploadStatus = .off
             case .failure(let error as CloudUploadError) where error.isFolderUnavailable:
                 uploadStatus = .unavailable(
-                    error.localizedDescription + " Loupe tries again in 15 minutes, or choose Upload Now.")
+                    error.localizedDescription + " Loupe tries again in 15 minutes, or choose Try Now.")
                 retries = true
                 staysAwake = true
             case .failure(let error): uploadStatus = .unavailable(error.localizedDescription)
@@ -174,9 +175,11 @@ extension AppModel {
     }
 
     /// So a long backup goes on overnight. Any pass that starts earlier takes its place. If the Mac sleeps, the retry
-    /// runs when it wakes.
-    private func retryUpload(stayingAwake: Bool) {
-        let delay = uploadRetryDelay
+    /// runs when it wakes. `delay` is `uploadRetryDelay` unless the connection has just come back.
+    private func retryUpload(stayingAwake: Bool, after delay: Duration? = nil) {
+        let delay = delay ?? uploadRetryDelay
+        uploadRetry?.cancel()
+        uploadRetryWait = DateInterval(start: Date(), duration: delay / .seconds(1))
         let stuck = Duration.seconds(Date().timeIntervalSince(uploadLastProgress ?? Date()))
         let awake = stayingAwake ? min(max(uploadAwakeLimit - stuck, .zero), delay) : .zero
         uploadAwake.isWanted = awake > .zero
@@ -188,7 +191,29 @@ extension AppModel {
                 try? await Task.sleep(for: delay - awake)
             }
             guard !Task.isCancelled else { return }
+            self?.uploadRetryWait = nil  // even if the pass can't start yet
             self?.scheduleUpload()
+        }
+    }
+
+    /// Starts following the connection. A retry that waits because the cloud isn't confirming or the folder isn't
+    /// there runs a few seconds after the connection comes back; going offline starts nothing.
+    func watchNetwork() {
+        network.observe { [weak self] isOnline in
+            guard let self else { return }
+            let isBack = isOffline && isOnline
+            isOffline = !isOnline
+            guard isBack, uploadRetry != nil, waitsForTheCloud else { return }
+            retryUpload(stayingAwake: true, after: uploadReconnectDelay)
+        }
+    }
+
+    /// Paused for something the connection may fix; low disk space isn't.
+    private var waitsForTheCloud: Bool {
+        switch uploadStatus {
+        case .finished(let report, _): report.paused == .noConfirmation
+        case .unavailable: true
+        default: false
         }
     }
 
@@ -204,6 +229,7 @@ extension AppModel {
         uploadLastProgress = nil
         uploadRetry?.cancel()
         uploadRetry = nil
+        uploadRetryWait = nil
         if let uploadTask {
             uploadTask.cancel()
             cancelledUpload = uploadTask

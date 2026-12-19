@@ -38,10 +38,10 @@ import Testing
         #expect(text().hasPrefix("Up to date"))
         report.paused = .lowDiskSpace
         #expect(text().hasPrefix("Paused: low disk space"))
-        #expect(text().contains("Loupe tries again in 15 minutes, or choose Upload Now"))
+        #expect(text().contains("Loupe tries again in 15 minutes, or choose Try Now"))
         report.paused = .noConfirmation
         #expect(text().hasPrefix("Paused: Nextcloud isn't confirming uploads"))
-        #expect(text().contains("Loupe tries again in 15 minutes, or choose Upload Now"))
+        #expect(text().contains("Loupe tries again in 15 minutes, or choose Try Now"))
         report.failed = 2
         #expect(text().contains("2 files couldn't be uploaded"))
     }

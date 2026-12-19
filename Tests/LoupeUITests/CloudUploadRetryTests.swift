@@ -26,6 +26,16 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
     func freeSpace(at folder: URL) -> Int64? { lock.withLock { isFull ? 0 : .max } }
 }
 
+/// A connection the test plugs in and out.
+@MainActor private final class FakeNetwork: NetworkConnection {
+    private var onChange: (@MainActor @Sendable (Bool) -> Void)?
+    var isOnline = true { didSet { onChange?(isOnline) } }
+    func observe(_ onChange: @escaping @MainActor @Sendable (Bool) -> Void) {
+        self.onChange = onChange
+        onChange(isOnline)
+    }
+}
+
 /// A paused upload goes on by itself.
 @MainActor @Suite struct CloudUploadRetryTests {
     private let lib: TestLibrary
@@ -159,7 +169,7 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         try await wait { model.uploadRetry != nil }
         let retry = try #require(model.uploadRetry)
         model.setUploadFolder(nil)
-        #expect(retry.isCancelled && model.uploadRetry == nil)
+        #expect(retry.isCancelled && model.uploadRetry == nil && model.uploadRetryWait == nil)
         await retry.value
         #expect(model.uploadTask == nil && model.uploadStatus == .off)
         await model.library?.stop()
@@ -184,11 +194,61 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         model.setUploadFolder(cloud)
         try await wait { model.uploadRetry != nil }
         let retry = try #require(model.uploadRetry)
+        let waiting = try #require(model.uploadRetryWait)
+        #expect(abs(waiting.duration - 60) < 0.01 && abs(waiting.start.timeIntervalSinceNow) < 5)
+        #expect(model.uploadSummary?.retry == waiting)
         volume.free()
-        model.scheduleUpload()  // Upload Now
-        #expect(retry.isCancelled && model.uploadRetry == nil)
+        model.scheduleUpload()  // Upload Now, or Try Now
+        #expect(retry.isCancelled && model.uploadRetry == nil && model.uploadRetryWait == nil)
         try await wait { report(model)?.uploaded == 1 }
         #expect(model.uploadRetry == nil)
+        await model.library?.stop()
+    }
+
+    /// No connection: the next try waits; when it comes back, Loupe tries again within seconds.
+    @Test func theConnectionComingBackTriesAgainSoon() async throws {
+        volume.free()
+        try FileManager.default.removeItem(at: cloud)
+        let model = try await openModel(retry: .seconds(60))
+        let network = FakeNetwork()
+        model.network = network
+        model.uploadReconnectDelay = .milliseconds(100)
+        model.watchNetwork()
+        network.isOnline = false
+        model.setUploadFolder(cloud)
+        try await wait { model.uploadRetry != nil }
+        let retry = try #require(model.uploadRetry)
+        #expect(model.uploadSummary?.text.hasPrefix("Offline · trying again at ") == true)
+        try FileManager.default.createDirectory(at: cloud, withIntermediateDirectories: true)
+        network.isOnline = false  // no news isn't a reason to try
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(model.uploadRetry == retry && model.uploadTask == nil && !isCopied)
+        network.isOnline = true
+        #expect(retry.isCancelled && model.uploadRetryWait.map { $0.duration < 1 } == true)
+        try await wait { report(model)?.uploaded == 1 }
+        #expect(model.uploadRetry == nil && model.uploadRetryWait == nil)
+        await model.library?.stop()
+    }
+
+    /// Low disk space doesn't come back with the connection; nor does anything happen without a waiting retry.
+    @Test func theConnectionAloneStartsNoPass() async throws {
+        let model = try await openModel(retry: .seconds(60))
+        let network = FakeNetwork()
+        model.network = network
+        model.uploadReconnectDelay = .milliseconds(10)
+        model.watchNetwork()
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.paused == .lowDiskSpace && model.uploadRetry != nil }
+        let retry = try #require(model.uploadRetry)
+        network.isOnline = false
+        network.isOnline = true
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(model.uploadRetry == retry && !retry.isCancelled && model.uploadTask == nil)
+        model.setUploadFolder(nil)
+        network.isOnline = false
+        network.isOnline = true
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(model.uploadTask == nil && model.uploadStatus == .off)
         await model.library?.stop()
     }
 }

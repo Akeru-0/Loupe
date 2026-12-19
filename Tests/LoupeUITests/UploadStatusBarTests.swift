@@ -60,6 +60,39 @@ private struct NoPreferences: PreferenceStore {
             == CloudUploadSummary(text: "Can't use upload folder", symbol: CloudUploadSummary.warning))
     }
 
+    /// While a retry waits, the line says when it comes, and "Offline" when the Mac has no connection.
+    @Test func waitingForTheNextTry() {
+        let wait = DateInterval(start: Date(), duration: 15 * 60)
+        let at = wait.end.formatted(date: .omitted, time: .shortened)
+        var report = CloudUploadReport()
+        report.paused = .noConfirmation
+        let paused = CloudUploadStatus.finished(report, at: Date())
+        #expect(paused.summary(cloud: "Nextcloud", retry: wait)
+            == CloudUploadSummary(text: "Nextcloud isn't confirming · trying again at \(at)", retry: wait))
+        #expect(paused.summary(cloud: "Nextcloud", retry: wait, isOffline: true)
+            == CloudUploadSummary(text: "Offline · trying again at \(at)", retry: wait))
+        let missing = CloudUploadStatus.unavailable("The folder isn't there.")
+        #expect(missing.summary(cloud: "Nextcloud", retry: wait)
+            == CloudUploadSummary(text: "Can't use upload folder · trying again at \(at)", retry: wait))
+        #expect(missing.summary(cloud: "Nextcloud", retry: wait, isOffline: true)?.text == "Offline · trying again at \(at)")
+        // Low disk space isn't the connection's fault; a folder that won't do isn't tried again.
+        report.paused = .lowDiskSpace
+        report.failed = 2
+        #expect(CloudUploadStatus.finished(report, at: Date()).summary(cloud: "Nextcloud", retry: wait, isOffline: true)
+            == CloudUploadSummary(text: "Paused: low disk space · trying again at \(at)", hasFailures: true, retry: wait))
+        #expect(missing.summary(cloud: "Nextcloud", isOffline: true)
+            == CloudUploadSummary(text: "Can't use upload folder", symbol: CloudUploadSummary.warning))
+    }
+
+    @Test func theModelsLineFollowsTheRetryAndTheConnection() {
+        let model = makeModel()
+        model.uploadStatus = .unavailable("The folder isn't there.")
+        let wait = DateInterval(start: Date(), duration: 60)
+        model.uploadRetryWait = wait
+        model.isOffline = true
+        #expect(model.uploadSummary?.retry == wait && model.uploadSummary?.text.hasPrefix("Offline · ") == true)
+    }
+
     @Test func onlyWithAnUploadFolderForThisLibrary() {
         let running = CloudUploadStatus.running(CloudUploadProgress(done: 1, total: 2))
         let model = makeModel()

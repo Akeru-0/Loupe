@@ -133,6 +133,12 @@ public struct SidebarGroup: Identifiable, Sendable {
     /// The next try after a paused pass, once `uploadRetryDelay` has passed.
     @ObservationIgnored var uploadRetry: Task<Void, Never>?
     @ObservationIgnored var uploadRetryDelay: Duration = .seconds(15 * 60)
+    /// From when the retry was scheduled until it runs, for the countdown ring; nil while none waits.
+    var uploadRetryWait: DateInterval?
+    /// Whether the Mac has no network connection (`watchNetwork`), and how long a retry waits once it is back.
+    var isOffline = false
+    @ObservationIgnored var network: any NetworkConnection = MacNetwork()
+    @ObservationIgnored var uploadReconnectDelay: Duration = .seconds(5)
     @ObservationIgnored var uploadProvider: any CloudProvider = SystemCloudProvider()
     /// Held while an upload runs, and while a retry is worth staying awake for: `uploadAwakeLimit` without progress.
     @ObservationIgnored var uploadAwake = KeepAwake(power: MacPower(), reason: "Loupe is backing up photos")
@@ -395,6 +401,7 @@ public struct SidebarGroup: Identifiable, Sendable {
             }
         })
         startCardDetection()
+        watchNetwork()
         Task {
             await nextcloud.load()
             if let problem = nextcloud.problem { log("Nextcloud: \(problem)") }

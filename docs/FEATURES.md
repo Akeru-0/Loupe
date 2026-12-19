@@ -648,6 +648,11 @@ you turn on [Free up space](#free-up-space-on-this-mac).
 - **Pauses** when less than 10 GB would stay free, or when nothing is confirmed for 10 minutes (longer for large
   videos), for example because the sync app is closed. **Settings ▸ Cloud** and the bottom of the sidebar say why. Loupe tries again after
   15 minutes, also when the folder isn't available, and continues where it stopped. **Upload Now** does so at once.
+- **Waiting for the next try:** the bottom of the sidebar and **Settings ▸ Cloud** say when it comes, such as
+  "Nextcloud isn't confirming · trying again at 14:35", next to a ring that fills up as the time passes. Click the ring,
+  or **Try Now** in Settings, to try at once. When the Mac has no network connection, they say **Offline** instead
+  (not for low disk space). When the connection comes back, Loupe tries again after a few seconds instead of waiting
+  out the 15 minutes. Going offline starts nothing. A Wi-Fi network without internet still counts as a connection.
 - **Keeps the Mac awake** while it uploads, if it is plugged in; the display may still sleep. It also stays awake between
   tries when nothing is confirmed or the folder isn't available, for up to 2 hours without progress, but not when disk
   space is low. After that the Mac may sleep, and Loupe tries again when it wakes. Closing the lid or choosing **Sleep**
