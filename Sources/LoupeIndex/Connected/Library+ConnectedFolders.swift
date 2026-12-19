@@ -62,6 +62,13 @@ extension Library {
         try save(folder)
     }
 
+    /// nil: the icon is guessed from the name again.
+    public func setConnectedFolderIcon(_ id: String, _ icon: ConnectedFolder.Icon?) throws {
+        guard var folder = connected.folders.entry(id) else { throw ConnectedFolderError.notFound }
+        folder.icon = icon
+        try save(folder)
+    }
+
     /// Its photos leave Loupe. The folder stays as it is, and so do the settings and ratings, for when it comes back.
     public func disconnect(_ id: String) async throws {
         let result: Result<Void, any Error> = await serialized {

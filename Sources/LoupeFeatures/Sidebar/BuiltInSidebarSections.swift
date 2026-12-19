@@ -2,7 +2,7 @@ import Foundation
 import LoupeCore
 import LoupeIndex
 
-/// Library, Favorites, Recently Added, and the connected cloud folders.
+/// Library, Favorites and Recently Added.
 struct LibrarySidebarSection: SidebarSection {
     let id = "library"
     let title: String? = nil
@@ -15,9 +15,7 @@ struct LibrarySidebarSection: SidebarSection {
             SidebarItem(
                 id: "recent", title: "Recently Added", systemImage: "clock",
                 scope: .recentlyAdded(days: settings.recentlyAddedDays)),
-        ] + (try index.connectedFolders()).map {
-            SidebarItem(id: "connected:\($0.id)", title: $0.name, systemImage: "iphone", scope: .connectedFolder($0.id))
-        }
+        ]
     }
 }
 
@@ -39,8 +37,8 @@ struct MediaTypesSidebarSection: SidebarSection {
     }
 }
 
-/// People (the people and pets face recognition found, with how many; it opens their grid), Edited (every
-/// edited photo), Duplicates (with the number of sets once there are any), Imports, Hidden and Recently
+/// The connected cloud folders, with their icons; People (the people and pets face recognition found, with how many; it
+/// opens their grid), Edited (every edited photo), Duplicates (with the number of sets once there are any), Imports, Hidden and Recently
 /// Deleted (both locked in the app), and Unable to Upload, only while some photos'
 /// cloud upload failed (with their number).
 struct UtilitiesSidebarSection: SidebarSection {
@@ -52,7 +50,10 @@ struct UtilitiesSidebarSection: SidebarSection {
         let people = try index.faceGroups().count
         let duplicates = try index.duplicateSetCount()
         let failed = try index.uploadFailurePhotoCount()
-        return [
+        let connected = try index.connectedFolders().map {
+            SidebarItem(id: "connected:\($0.id)", title: $0.name, systemImage: $0.symbol, scope: .connectedFolder($0.id))
+        }
+        return connected + [
             SidebarItem(
                 id: "people", title: "People", systemImage: "person.crop.square", scope: .people,
                 badge: people > 0 ? people : nil),

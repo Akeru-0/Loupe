@@ -132,6 +132,50 @@ private func local(_ y: Int, _ mo: Int, _ d: Int, _ h: Int, _ mi: Int, _ s: Int)
     func refusesWhatIsNoDate(_ name: String) { #expect(captureDate(fromName: name) == nil) }
 }
 
+@Suite struct ConnectedFolderIconTests {
+    @Test(arguments: [
+        ("iPad Pro", ConnectedFolder.Icon.ipad), ("IPAD", .ipad), ("Camera Uploads", .camera), ("GoPro", .camera),
+        ("dslr", .camera), ("Canon R6", .camera), ("NIKON", .camera), ("Sony", .camera), ("Fujifilm", .camera),
+        ("iPhone", .iphone), ("Phone", .iphone), ("my phone uploads", .iphone), ("Mac", .mac), ("Mac mini", .mac),
+        ("Office mac", .mac), ("MacBook", .folder), ("Macro", .folder), ("Photos", .folder), ("", .folder),
+        ("iPad camera", .ipad), ("Camera phone", .camera),
+    ])
+    func guessesFromTheName(_ name: String, _ icon: ConnectedFolder.Icon) { #expect(ConnectedFolder.Icon.guess(fromName: name) == icon) }
+
+    @Test func symbols() {
+        #expect(ConnectedFolder.Icon.allCases.map(\.symbol) == ["iphone", "ipad", "camera", "macbook", "folder", "cloud"])
+    }
+
+    @Test func aRecordWithoutAnIconDecodes() throws {
+        let folder = ConnectedFolder(id: "a", path: "/x/Camera", name: "Camera", showsInLibrary: true, isCloud: true)
+        var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(folder)) as? [String: Any])
+        json["icon"] = nil
+        let old = try JSONDecoder().decode(ConnectedFolder.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(old.icon == nil && old.symbol == "camera")
+        var chosen = folder
+        chosen.icon = .mac
+        #expect(try JSONDecoder().decode(ConnectedFolder.self, from: JSONEncoder().encode(chosen)).symbol == "macbook")
+    }
+
+    @Test func theChoiceIsKeptAndAutomaticGuessesAgain() async throws {
+        let env = try await PhoneEnv()
+        try await env.library.setConnectedFolder(env.folder.id, name: "iPad")
+        #expect(try env.index.connectedFolders().map(\.symbol) == ["ipad"])
+        try await env.library.setConnectedFolderIcon(env.folder.id, .camera)
+        #expect(try env.index.connectedFolders().map(\.symbol) == ["camera"])
+        try env.upload(PhoneEnv.name + ".jpg")
+        await env.scan()
+        #expect(try env.index.cellInfo(ids: [env.id()], root: env.lib.root).first?.value.connectedSymbol == "camera")
+
+        let reopened = try env.reopened()
+        #expect(reopened.connectedFolders.first?.icon == .camera)
+        #expect(try reopened.index.connectedFolders().map(\.symbol) == ["camera"])
+        try await reopened.setConnectedFolderIcon(env.folder.id, nil)
+        #expect(reopened.connectedFolders.first?.icon == nil)
+        #expect(try reopened.index.connectedFolders().map(\.symbol) == ["ipad"])
+    }
+}
+
 @Suite struct ConnectedFoldersTests {
     // MARK: - Connecting
 

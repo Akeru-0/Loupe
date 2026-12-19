@@ -60,6 +60,14 @@ extension AppModel {
         }
     }
 
+    /// nil: Automatic, guessed from the name.
+    func setConnectedFolderIcon(_ id: String, _ icon: ConnectedFolder.Icon?) {
+        guard let library else { return }
+        Task {
+            do { try await library.setConnectedFolderIcon(id, icon) } catch { present(error) }
+        }
+    }
+
     func disconnectFolder(_ id: String) async {
         guard let library else { return }
         do { try await library.disconnect(id) } catch { return present(error) }
@@ -256,5 +264,10 @@ extension AppModel {
     /// "iPhone": what to call the place a photo is in.
     func connectedName(of photo: PhotoRecord) -> String? {
         photo.connectedFolder.map { id in connectedFolders.first { $0.id == id }?.folder.name ?? "the connected folder" }
+    }
+
+    /// The SF Symbol of the icon of the connected folder a photo is in.
+    func connectedSymbol(of photo: PhotoRecord) -> String {
+        connectedFolders.first { $0.id == photo.connectedFolder }?.folder.symbol ?? ConnectedFolder.Icon.folder.symbol
     }
 }

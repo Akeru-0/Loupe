@@ -19,12 +19,46 @@ public struct ConnectedFolder: DurableRecord, Identifiable {
     var doubtedSince: Double?
     /// The kinds of file (by extension) the cloud downloads just to make a preview: they get none.
     public internal(set) var costlyKinds: [String] = []
+    /// The icon the user chose; nil: guessed from the name.
+    public var icon: Icon?
 
     var recordID: String { id }
+    /// Its icon's SF Symbol.
+    public var symbol: String { (icon ?? Icon.guess(fromName: name)).symbol }
     public var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
     /// What `photo.locationId` says for its photos.
     static func locationID(_ id: String) -> String { "connected:" + id }
+}
+
+extension ConnectedFolder {
+    /// What a connected folder's photos come from, shown in the sidebar and on its photos.
+    public enum Icon: String, Codable, CaseIterable, Sendable {
+        case iphone, ipad, camera, mac, folder, cloud
+
+        public var symbol: String { self == .mac ? "macbook" : rawValue }
+
+        public var title: String {
+            switch self {
+            case .iphone: "iPhone"
+            case .ipad: "iPad"
+            case .camera: "Camera"
+            case .mac: "Mac"
+            case .folder: "Folder"
+            case .cloud: "Cloud"
+            }
+        }
+
+        /// The icon a folder's name suggests: "iPad Pro" an iPad, "GoPro" a camera, "Phone" an iPhone, "Mac mini" a Mac.
+        public static func guess(fromName name: String) -> Icon {
+            let name = name.lowercased()
+            if name.contains("ipad") { return .ipad }
+            if ["camera", "gopro", "dslr", "canon", "nikon", "sony", "fuji"].contains(where: name.contains) { return .camera }
+            if name.contains("phone") { return .iphone }  // also "iphone"
+            if name.contains(/\bmac\b/) { return .mac }
+            return .folder
+        }
+    }
 }
 
 /// How a connected folder looked when Loupe last listed it.
@@ -146,14 +180,14 @@ final class ConnectedStore: @unchecked Sendable {
     func updateIndex() throws {
         let folders = connected()
         try index.dbPool.write { db in
-            let known = try Row.fetchAll(db, sql: "SELECT id, name, showsInLibrary FROM connected_folder ORDER BY rowid")
-                .map { [$0["id"] as String, $0["name"] as String, String($0["showsInLibrary"] as Bool)] }
-            guard known != folders.map({ [$0.id, $0.name, String($0.showsInLibrary)] }) else { return }
+            let known = try Row.fetchAll(db, sql: "SELECT id, name, showsInLibrary, symbol FROM connected_folder ORDER BY rowid")
+                .map { [$0["id"] as String, $0["name"] as String, String($0["showsInLibrary"] as Bool), $0["symbol"] as String? ?? ""] }
+            guard known != folders.map({ [$0.id, $0.name, String($0.showsInLibrary), $0.symbol] }) else { return }
             try db.execute(sql: "DELETE FROM connected_folder")
             for folder in folders {
                 try db.execute(
-                    sql: "INSERT INTO connected_folder(id, name, showsInLibrary) VALUES (?, ?, ?)",
-                    arguments: [folder.id, folder.name, folder.showsInLibrary])
+                    sql: "INSERT INTO connected_folder(id, name, showsInLibrary, symbol) VALUES (?, ?, ?, ?)",
+                    arguments: [folder.id, folder.name, folder.showsInLibrary, folder.symbol])
             }
             try db.execute(
                 sql: "DELETE FROM photo WHERE connectedFolder IS NOT NULL AND connectedFolder NOT IN (SELECT id FROM connected_folder)")
@@ -162,9 +196,12 @@ final class ConnectedStore: @unchecked Sendable {
 }
 
 extension LibraryIndex {
-    /// The connected folders, in the order they were added.
-    public func connectedFolders() throws -> [(id: String, name: String)] {
-        try dbPool.read { try GRDB.Row.fetchAll($0, sql: "SELECT id, name FROM connected_folder ORDER BY rowid").map { ($0["id"], $0["name"]) } }
+    /// The connected folders, in the order they were added, with their icons' SF Symbols.
+    public func connectedFolders() throws -> [(id: String, name: String, symbol: String)] {
+        try dbPool.read {
+            try GRDB.Row.fetchAll($0, sql: "SELECT id, name, symbol FROM connected_folder ORDER BY rowid")
+                .map { ($0["id"], $0["name"], $0["symbol"] ?? ConnectedFolder.Icon.folder.symbol) }
+        }
     }
 
     /// Of `ids`, the photos in connected folders.

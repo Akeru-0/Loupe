@@ -75,7 +75,6 @@ How Loupe treats your files:
 - **Library**: every photo.
 - **Favorites**: photos marked as favorite.
 - **Recently Added**: photos added in the last 30 days.
-- Your [connected folders](#connected-folders), each with a phone icon.
 
 **Devices**
 - Appears while a camera card or an external drive is connected.
@@ -91,6 +90,7 @@ How Loupe treats your files:
 - Each appears only if your library has that kind of photo.
 
 **Utilities**
+- Your [connected folders](#connected-folders) first, each with its icon.
 - **People**: faces and pets Loupe has recognised.
 - **Edited**: every edited photo, newest edit first.
 - **Duplicates**: identical copies of the same photo.
@@ -108,6 +108,7 @@ How Loupe treats your files:
 - Drag a section header onto another to change the section order.
 - Drag albums to reorder them.
 - Right-click an album and choose **Change Icon…** to pick one of 24 icons.
+- Right-click a connected folder and choose **Icon** to pick its icon.
 - Right-click an album, tag, media type, Library, Favorites, Recently Added or Edited and choose
   **Nextcloud Link** to share all of it (see [Nextcloud links](#nextcloud-links)).
 - Sections with nothing in them are hidden (except Albums).
@@ -623,6 +624,9 @@ you turn on [Free up space](#free-up-space-on-this-mac).
   then waits for as long as its size calls for. Sharing isn't limited.
 - **Never replaces other files:** if the folder has another file with the same name, the photo is uploaded next to it
   as `IMG_1 (2).jpg`, with its sidecar. A file that is already there and is the same isn't uploaded again.
+- **Follows moves:** a photo you move or rename, in Loupe or in Finder, or a folder you rename, is moved in the upload
+  folder too, with its sidecar, instead of being uploaded again. Only if it is the same file, and only Loupe's own copy.
+  The cloud confirms it again at its new place. A folder that the move left empty is removed.
 - **When it runs:** after start-up, after changes, or with **Upload Now**.
 - **Pauses** when less than 10 GB would stay free, or when nothing is confirmed for 10 minutes (longer for large
   videos), for example because the sync app is closed. **Settings ▸ Cloud** and the bottom of the sidebar say why. Loupe tries again after
@@ -633,8 +637,9 @@ you turn on [Free up space](#free-up-space-on-this-mac).
   still puts the Mac to sleep, and the upload waits until it wakes.
 - **Another upload folder** gets the whole library; the old one stays as it is.
 - **Failures:** failed photos are listed under **Utilities ▸ Unable to Upload**, with **Retry Upload**.
-- **Nothing is deleted from the upload folder.** Photos you delete in Loupe stay there, and **Turn Off** leaves
-  what's already uploaded. It can't be turned off or changed while originals are only in the folder.
+- **No photo is deleted from the upload folder.** Photos you delete in Loupe stay there, and so do copies that earlier
+  versions of Loupe left behind after moves. **Turn Off** leaves what's already uploaded. It can't be turned off or
+  changed while originals are only in the folder.
 
 ### Originals in the cloud
 
@@ -656,6 +661,8 @@ Loupe can show a photo whose original is only in the upload folder. It removes o
 - **Settings ▸ Cloud** says how many photos could be kept only in the cloud. Favorites, edited photos, marked ones, ones in
   Recently Deleted, ones taken or added in the last 30 days (you choose) and ones the cloud hasn't confirmed always stay.
   **Download All Originals** brings everything back.
+- **Moving such a photo** in Loupe, or renaming its folder, moves its original in the upload folder too. If that can't be
+  done, it stays where it is, and Loupe still finds it there.
 - **Deleting such a photo permanently** leaves its original in the cloud.
 - The list of these photos is in `.loupe/cloud`. Don't delete that folder. Rename folders in Loupe, not in Finder, while
   originals in them are only in the cloud.
@@ -689,12 +696,16 @@ on, for each library. The cloud then holds the only copy, so Loupe asks you to c
 Loupe can show the photos your phone uploads to a cloud folder, without storing them on this Mac.
 
 - **Connect one:** **Settings ▸ Cloud ▸ Connect Folder…**. Give it a name, such as iPhone. It gets its own item in the
-  sidebar. **Show in Library** also puts its photos among your own, by the date they were taken. A folder that overlaps your
+  sidebar, under **Utilities**. **Show in Library** also puts its photos among your own, by the date they were taken. A folder that overlaps your
   library or another folder Loupe uses is refused.
 - **Loupe changes nothing in the folder.** Ratings, favorites, tags and rotation are kept in `.loupe/connected` in your
   library, so don't delete that folder. **Remove** only disconnects the folder. Its settings and ratings come back when you
   connect it again.
-- **A phone** in the corner marks these photos, in the place of the cloud.
+- **Its icon:** an iPhone, iPad, camera, Mac, folder or cloud, guessed from the folder's name (a folder named iPad gets the
+  iPad, one named GoPro or Canon the camera, one named Phone the iPhone, anything else the folder). To choose another,
+  right-click the folder in the sidebar and choose **Icon**, or pick it in **Settings ▸ Cloud**; **Automatic** goes back to
+  the guess.
+- **Its folder's icon** in the corner marks these photos, in the place of the cloud.
 - **Previews** come from the cloud for the photos on screen, and stay on this Mac (up to 2 GB). If the cloud downloads whole
   originals for them, Loupe stops asking for that kind of file there; **Settings ▸ Cloud** says so.
 - **Opening a photo** shows the preview and downloads a copy of the original. Loupe keeps up to 5 GB of copies and removes

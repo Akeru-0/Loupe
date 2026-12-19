@@ -116,7 +116,7 @@ struct CloudUploadTime: Sendable {
 /// online-only, so a library larger than the free space fits. A file Loupe didn't put there is never replaced: the photo
 /// goes next to it as "IMG_1 (2).jpg". A photo kept from a connected cloud folder (the phone's) isn't
 /// copied while that folder has it: it is in the cloud already. Its sidecar is. Nothing is ever deleted from the folder: removing a photo here leaves its upload
-/// in place.
+/// in place. A file moved in the library takes Loupe's copy of it along (`CloudUploadPass.takeCopyAlong`).
 ///
 /// The folder's app does the uploading, so a speed limit spaces out the copies.
 public final class CloudUploader: Sendable {
@@ -129,6 +129,8 @@ public final class CloudUploader: Sendable {
     private let time: CloudUploadTime
     /// Connected cloud folders, by id: a library file with the content of one of their files isn't copied again.
     private let covering: Set<String>
+    /// Called when a copy was moved and isn't recorded yet (tests).
+    private let onMove: @Sendable (CloudMoveStep) -> Void
 
     public convenience init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider = SystemCloudProvider(),
@@ -142,8 +144,10 @@ public final class CloudUploader: Sendable {
 
     init(
         index: LibraryIndex, root: URL, destination: URL, provider: any CloudProvider, limits: CloudUploadLimits,
-        speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = []
+        speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = [],
+        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }
     ) {
+        self.onMove = onMove
         self.covering = covering
         self.speed = speed
         self.time = time
@@ -162,7 +166,7 @@ public final class CloudUploader: Sendable {
         let folder = try checkDestination()
         return try await CloudUploadPass(
             index: index, root: root, destination: destination, folder: folder, provider: provider, limits: limits,
-            speed: speed, time: time, covering: covering, progress: progress
+            speed: speed, time: time, covering: covering, onMove: onMove, progress: progress
         ).run()
     }
 

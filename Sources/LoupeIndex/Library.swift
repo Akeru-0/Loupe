@@ -31,6 +31,8 @@ public actor Library {
     func setSettleDelay(_ delay: TimeInterval) { settleDelay = delay }
     /// Originals removed from the library that aren't deleted yet (see CloudRemoval/).
     nonisolated let holding: HoldingFolder
+    /// The cloud's copies of originals that are being downloaded.
+    nonisolated let downloading = CloudCopiesInUse()
     /// Whether a scan of the whole library has succeeded since it was opened.
     private(set) var hasScanned = false
     var isRemovingOriginals = false
@@ -39,6 +41,9 @@ public actor Library {
     /// What a removal has just done (tests).
     var onRemovalStep: @Sendable (RemovalStep) async -> Void = { _ in }
     func setOnRemovalStep(_ body: @escaping @Sendable (RemovalStep) async -> Void) { onRemovalStep = body }
+    /// Where a move of originals in the cloud is (tests).
+    var onCloudMoveStep: @Sendable (CloudMoveStep) -> Void = { _ in }
+    func setOnCloudMoveStep(_ body: @escaping @Sendable (CloudMoveStep) -> Void) { onCloudMoveStep = body }
     public nonisolated let settings: LibrarySettings
     private let registry: FeatureRegistry
     private var watcher: FolderWatcher?
@@ -745,6 +750,7 @@ public actor Library {
             try? cloud.move(absent.map { (from: $0.to, to: $0.from) })
             throw error
         }
+        moveCloudFiles(absent)
         await carryHashes([(url, newURL)])
 
         // Rescan is not recursive: a full scan drops the old paths and picks up the new ones.

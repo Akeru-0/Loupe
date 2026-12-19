@@ -23,6 +23,31 @@ public enum CloudOriginalError: LocalizedError, Equatable {
     }
 }
 
+/// The cloud's copies that are being downloaded now. A move in the library leaves them where they are.
+final class CloudCopiesInUse: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [String: Int] = [:]
+
+    private static func key(_ folder: String, _ cloudPath: String) -> String {
+        folder + "\u{0}" + CloudUploadPass.key(cloudPath)
+    }
+
+    func begin(_ files: [(folder: String, cloudPath: String)]) {
+        lock.withLock { for file in files { counts[Self.key(file.folder, file.cloudPath), default: 0] += 1 } }
+    }
+
+    func end(_ files: [(folder: String, cloudPath: String)]) {
+        lock.withLock {
+            for file in files {
+                let key = Self.key(file.folder, file.cloudPath)
+                counts[key] = (counts[key] ?? 1) > 1 ? counts[key]! - 1 : nil
+            }
+        }
+    }
+
+    func contains(_ folder: String, _ cloudPath: String) -> Bool { lock.withLock { counts[Self.key(folder, cloudPath)] != nil } }
+}
+
 /// How far a photo's download is, by bytes over all its files. The fraction is nil as long as the cloud doesn't say how
 /// much of the current file is here.
 struct CloudDownloadBytes {

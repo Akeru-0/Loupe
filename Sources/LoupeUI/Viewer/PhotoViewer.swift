@@ -178,11 +178,11 @@ import SwiftUI
         return app.downloadProblem(of: records.photo)
     }
 
-    /// The badge in the bottom bar and its help; nil without an upload folder, or for a photo that is only here. A phone for
-    /// a photo in a connected folder.
+    /// The badge in the bottom bar and its help; nil without an upload folder, or for a photo that is only here. Its folder's
+    /// icon for a photo in a connected folder.
     var cloudBadge: (symbol: String, help: String)? {
         if let records, let name = app.connectedName(of: records.photo) {
-            return ("iphone", records.photo.cloudID != nil ? "In \(name) — showing a preview" : "In \(name) — a copy is on this Mac for now")
+            return (app.connectedSymbol(of: records.photo), records.photo.cloudID != nil ? "In \(name) — showing a preview" : "In \(name) — a copy is on this Mac for now")
         }
         guard app.uploadFolder != nil, let records else { return nil }
         if records.photo.cloudID != nil { return ("icloud", "Only in \(app.cloudName) — showing a preview") }

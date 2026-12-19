@@ -147,8 +147,13 @@ private final class RandomRun: @unchecked Sendable {
         let listed = (try? Data(contentsOf: e.manifest)).flatMap { try? CloudManifest(data: $0) }?.photos.flatMap(\.files) ?? []
         // The cloud's copy may be broken: then the file that was just changed was the last one.
         return listed.contains {
-            $0.sha256 == sha && e.lib.url($0.path).path != url.path && (try? Data(contentsOf: e.cloud.url($0.cloudPath))) == data
+            $0.sha256 == sha && e.lib.url($0.path).path != url.path && (try? Data(contentsOf: cloudURL(of: $0))) == data
         }
+    }
+
+    /// Where the cloud's copy of a recorded file is, also while a move is unsettled.
+    private func cloudURL(of file: CloudOriginal.File) -> URL {
+        Library.MissingOriginal(cloudFolder: e.folder, file: file).cloudURL
     }
 
     /// The cloud loses or changes a copy, but never one that is an original's last place: nobody could help that.
@@ -233,12 +238,13 @@ private final class RandomRun: @unchecked Sendable {
         case 16..<22:
             guard let id = try anyID() else { return "-" }
             let folders = ["", "A", "B"].filter { $0.isEmpty || e.exists($0) }
-            _ = await library.move([id], toFolder: pick(folders)!)
-            return "move"
+            if chance(30) { return try await moveInFinder(id, to: pick(folders)!) }
+            if try e.index.photo(id: id)?.cloudID != nil { totals.add("moved only in the cloud") }
+            let folder = pick(folders)!
+            return try await "move" + cutOff { _ = await library.move([id], toFolder: folder) }
         case 22..<25:
             for (old, new) in [("A", "C"), ("C", "A")] where e.exists(old) && !e.exists(new) {
-                _ = try? await library.renameFolder(old, to: new)
-                break
+                return try await "rename folder" + cutOff { _ = try? await library.renameFolder(old, to: new) }
             }
             return "rename folder"
         case 25..<29:
@@ -257,7 +263,7 @@ private final class RandomRun: @unchecked Sendable {
             let held = library.holding.all().filter { $0.photo.entryID == photo.cloudID }
                 .flatMap { held in held.present.compactMap { try? Data(contentsOf: held.url(of: $0)) } }
             let listed = await library.cloud.entries(withFiles: paths).flatMap { entry in
-                entry.files.compactMap { e.cloud.url($0.cloudPath) }.compactMap { try? Data(contentsOf: $0) }
+                entry.files.map(cloudURL).compactMap { try? Data(contentsOf: $0) }
             }
             guard await library.deletePermanently([id]).isEmpty else { return "delete for good failed" }
             for data in here + held where originals.contains(data) && !e.inLibrary().contains(data) {
@@ -266,8 +272,7 @@ private final class RandomRun: @unchecked Sendable {
             originals.subtract(here + held + listed)
             return "delete for good"
         case 34..<48:
-            try await e.backUp()
-            return "back up"
+            return try await "back up" + cutOff { try await self.e.backUp() }
         case 48..<52:
             breakCloud()
             return "break the cloud"
@@ -326,6 +331,44 @@ private final class RandomRun: @unchecked Sendable {
             try await e.relaunch()
             return "relaunch"
         }
+    }
+
+    /// Sometimes a crash right where a move of copies in the cloud stands: written down and not moved yet, or moved and
+    /// not written down yet.
+    private func cutOff(_ work: () async throws -> Void) async throws -> String {
+        guard chance(40) else {
+            try await work()
+            return ""
+        }
+        let step = pick([CloudMoveStep.recorded, .moved])!
+        let snapshot = RemovalEnv.Snapshot(), places = e.places, index = e.index
+        let hook: @Sendable (CloudMoveStep) -> Void = { reached in
+            if reached == step, !snapshot.exists { try? snapshot.take(places, index) }
+        }
+        await e.library.setOnCloudMoveStep(hook)
+        e.onMove = hook
+        try await work()
+        await e.library.setOnCloudMoveStep { _ in }
+        e.onMove = { _ in }
+        guard snapshot.exists else { return "" }
+        totals.add("crashed moving in the cloud")
+        try await e.crash(to: snapshot, newIndex: chance(20)) { _ = check("crash moving in the cloud") }
+        return " (crash at \(step))"
+    }
+
+    /// The photo's files and its sidecar, as Finder moves them, then a scan. Only a photo that is all here.
+    private func moveInFinder(_ id: Int64, to folder: String) async throws -> String {
+        guard let photo = try e.index.photo(id: id), photo.cloudID == nil, !Library.isDeleted(photo) else { return "-" }
+        let group = try e.index.groupFiles(ofPhoto: id, root: e.lib.root)
+        let urls = group.versions.map(\.file.url) + (group.sidecar.map { [$0] } ?? [])
+        let target = folder.isEmpty ? e.lib.root : e.lib.url(folder)
+        guard group.absent == nil, urls.allSatisfy(HoldingFolder.isFile),
+            urls.allSatisfy({ !FileManager.default.fileExists(atPath: target.appendingPathComponent($0.lastPathComponent).path) })
+        else { return "-" }
+        for url in urls { try FileManager.default.moveItem(at: url, to: target.appendingPathComponent(url.lastPathComponent)) }
+        _ = await e.library.initialSync()
+        totals.add("moved in Finder")
+        return "move in Finder"
     }
 
     private func isInTrash(_ data: Data) -> Bool {

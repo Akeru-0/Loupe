@@ -24,6 +24,9 @@ public struct CloudOriginal: Codable, Equatable, Sendable, Identifiable {
         public var pixelWidth: Int?
         public var pixelHeight: Int?
         public var duration: Double?
+        /// Where it was in the upload folder while Loupe moves it to `cloudPath`. Until the move is written down as done,
+        /// the file is at one of the two.
+        public var movedFrom: String?
     }
 
     /// The photo's metadata, for one without a sidecar.
@@ -77,7 +80,9 @@ public struct CloudOriginal: Codable, Equatable, Sendable, Identifiable {
         }
         return UUID(uuidString: id) != nil && cloudFolder.hasPrefix("/") && isSafe(preview) && !preview.contains("/")
             && !files.isEmpty
-            && files.allSatisfy { isSafe($0.path) && isSafe($0.cloudPath) && $0.size >= 0 && $0.sha256.count == 64 }
+            && files.allSatisfy {
+                isSafe($0.path) && isSafe($0.cloudPath) && $0.movedFrom.map(isSafe) ?? true && $0.size >= 0 && $0.sha256.count == 64
+            }
             && Set(files.map { ($0.path as NSString).deletingLastPathComponent }).count == 1
     }
 }

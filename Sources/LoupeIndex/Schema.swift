@@ -252,6 +252,10 @@ enum Schema {
             // When a missing original was last brought back, so it isn't removed again right away.
             try db.execute(sql: "ALTER TABLE upload_state ADD COLUMN downloadedAt DOUBLE")
         }
+        migrator.registerMigration("v16") { db in
+            // A connected folder's icon (`ConnectedFolder.symbol`), filled in by `ConnectedStore.updateIndex`.
+            try db.execute(sql: "ALTER TABLE connected_folder ADD COLUMN symbol TEXT")
+        }
         return migrator
     }
 

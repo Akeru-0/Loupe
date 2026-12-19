@@ -112,9 +112,17 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         let id = try #require(model.connectedFolders.first?.id)
         #expect(model.connectedFolders.count == 1 && model.connectedFolders[0].folder.showsInLibrary)
         try await library.setConnectedFolder(id, name: "iPhone")
-        let items = try LibrarySidebarSection().items(index: library.index, root: lib.root, settings: model.settings)
-        let item = try #require(items.last)
-        #expect(item.title == "iPhone" && item.systemImage == "iphone" && item.scope == .connectedFolder(id))
+        #expect(try !LibrarySidebarSection().items(index: library.index, root: lib.root, settings: model.settings)
+            .contains { $0.scope == .connectedFolder(id) })
+        func item() throws -> SidebarItem {
+            try #require(try UtilitiesSidebarSection().items(index: library.index, root: lib.root, settings: model.settings).first)
+        }
+        #expect(try item().id == "connected:\(id)" && item().title == "iPhone" && item().systemImage == "iphone")
+        #expect(try item().scope == .connectedFolder(id))
+        try await library.setConnectedFolder(id, name: "GoPro")
+        #expect(try item().systemImage == "camera")
+        try await library.setConnectedFolderIcon(id, .cloud)
+        #expect(try item().systemImage == "cloud")
 
         await model.disconnectFolder(id)
         #expect(model.connectedFolders.isEmpty && model.connectedWatchers.isEmpty && model.connectedPaths.isEmpty)
@@ -312,7 +320,10 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         let viewer = PhotoViewerModel(app: model)
         viewer.start()
         try await wait { viewer.image != nil }
-        #expect(viewer.cloudBadge?.symbol == "iphone")
+        #expect(viewer.cloudBadge?.symbol == "folder")  // guessed from the folder's name
+        try await library.setConnectedFolderIcon(try #require(model.connectedFolders.first?.id), .ipad)
+        await model.loadConnectedFolders()
+        #expect(viewer.cloudBadge?.symbol == "ipad")
         try await wait { viewer.focusedVersion?.isCloudOnly == false }
         #expect(viewer.cloudBadge?.help.contains("a copy is on this Mac") == true)
         let file = try #require(try library.index.versions(ofPhoto: ids[0]).first).url(in: library.location.rootURL)
@@ -462,7 +473,7 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
 }
 
 @MainActor @Suite struct PhoneBadgeTests {
-    private func cell(_ cloudState: CloudState, showsCloud: Bool, white: Bool = false) throws -> PhotoCellView {
+    private func cell(_ cloudState: CloudState, showsCloud: Bool, white: Bool = false, symbol: String = "iphone") throws -> PhotoCellView {
         let context = try #require(CGContext(
             data: nil, width: 320, height: 320, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
@@ -473,7 +484,7 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         view.show(CellInfo(
             id: 1, displayFile: MediaFile(url: URL(fileURLWithPath: "/x/1.jpg"), size: 1, modified: .now, created: .now),
             displayKind: .jpeg, rating: 5, isFavorite: true, isEdited: true, badges: ["JPG"], cloudState: cloudState,
-            connectedFolder: "a"), showsCloud: showsCloud)
+            connectedFolder: "a", connectedSymbol: symbol), showsCloud: showsCloud)
         view.setImage(context.makeImage(), failed: false)
         view.layout()
         return view
@@ -493,5 +504,14 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         }
         #expect(try cell(.none, showsCloud: false, white: true).badgePictures.last
             === BadgeImages.symbol("iphone", scale: 2, isBlack: true)?.image)
+    }
+
+    @Test func theFoldersIconInTheCloudsPlace() throws {
+        for symbol in ["ipad", "camera", "macbook", "folder", "cloud"] {
+            let view = try cell(.inCloud, showsCloud: true, symbol: symbol)
+            #expect(view.badgePictures.last === BadgeImages.symbol(symbol, scale: 2, isBlack: false)?.image)
+            #expect(view.badgeFrames[2].maxX <= view.badgeFrames[4].minX)
+            #expect(view.accessibilityValue() as? String == "In a connected folder")
+        }
     }
 }

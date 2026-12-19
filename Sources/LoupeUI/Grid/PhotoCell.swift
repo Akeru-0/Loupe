@@ -365,16 +365,16 @@ final class PhotoCellView: NSView {
         switch cloudSymbol {
         case "icloud.fill": "In the cloud and on this Mac"
         case "icloud": "Only in the cloud"
-        case "iphone": "In a connected folder"
-        default: nil
+        case "": nil
+        default: "In a connected folder"
         }
     }
 
-    /// `showsCloud`: an upload folder is set. A photo in a connected folder has a phone in the cloud's place.
+    /// `showsCloud`: an upload folder is set. A photo in a connected folder has its folder's icon in the cloud's place.
     func show(_ info: CellInfo?, showsCloud: Bool = false) {
         let cloudState = showsCloud ? info?.cloudState ?? CloudState.none : CloudState.none
         let cloudSymbol = switch cloudState {
-        case _ where info?.connectedFolder != nil: "iphone"
+        case _ where info?.connectedFolder != nil: info?.connectedSymbol ?? ConnectedFolder.Icon.folder.symbol
         case .inCloud: "icloud.fill"
         case .onlyInCloud: "icloud"
         case .none: ""
@@ -432,8 +432,8 @@ final class PhotoCellView: NSView {
         let corner = CGRect(x: photo.maxX - cornerWidth, y: photo.minY + 4, width: cornerWidth, height: 15)
         if !tiny, !cloudSymbol.isEmpty, let picture = BadgeImages.symbol(cloudSymbol, scale: scale) {
             cloud.isHidden = false
-            // 2 points down: the heart is taller, and drawn low in its picture. The phone is as tall as the heart.
-            let down: CGFloat = cloudSymbol == "iphone" ? 0 : 2
+            // 2 points down: the heart is taller, and drawn low in its picture. The phone and the iPad are as tall as the heart.
+            let down: CGFloat = ["iphone", "ipad"].contains(cloudSymbol) ? 0 : 2
             place(cloud, in: corner, { BadgeImages.symbol(cloudSymbol, scale: scale, isBlack: $0) }) { CGPoint(x: heartMaxX - $0.width, y: photo.minY + inset + down) }
             heartMaxX -= picture.size.width - BadgeImages.margin
         } else {

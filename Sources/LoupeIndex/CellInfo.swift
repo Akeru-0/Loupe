@@ -20,6 +20,8 @@ public struct CellInfo: Hashable, Sendable {
     public var cloudState: CloudState
     /// The connected cloud folder it is in (`PhotoRecord.connectedFolder`).
     public var connectedFolder: String?
+    /// That folder's icon (`ConnectedFolder.symbol`).
+    public var connectedSymbol: String?
 
     /// What to make the picture from: `displayFile`, or the preview, which is a still even for a video.
     public var imageFile: MediaFile { preview ?? displayFile }
@@ -30,7 +32,7 @@ public struct CellInfo: Hashable, Sendable {
     public init(
         id: Int64, displayFile: MediaFile, displayKind: VersionKind, rating: Int, isFavorite: Bool,
         isEdited: Bool, rotation: Int? = nil, badges: [String], preview: MediaFile? = nil,
-        cloudState: CloudState = .none, connectedFolder: String? = nil
+        cloudState: CloudState = .none, connectedFolder: String? = nil, connectedSymbol: String? = nil
     ) {
         self.id = id
         self.displayFile = displayFile
@@ -43,6 +45,7 @@ public struct CellInfo: Hashable, Sendable {
         self.preview = preview
         self.cloudState = cloudState
         self.connectedFolder = connectedFolder
+        self.connectedSymbol = connectedSymbol
     }
 
     /// A video shows its duration. Otherwise the kinds, except that a lone still format (just a JPEG) shows nothing
@@ -85,7 +88,8 @@ extension LibraryIndex {
         let (photos, versions, states) = try dbPool.read { db in
             let list = Self.jsonList(ids)
             let photos = try GRDB.Row.fetchAll(db, sql: """
-                SELECT id, rating, isFavorite, hasLightCraftEdits, rotation, cloudPreview, connectedFolder FROM photo
+                SELECT id, rating, isFavorite, hasLightCraftEdits, rotation, cloudPreview, connectedFolder,
+                    (SELECT symbol FROM connected_folder c WHERE c.id = photo.connectedFolder) AS connectedSymbol FROM photo
                 WHERE id IN (SELECT value FROM json_each(?))
                 """, arguments: [list])
             let versions = try VersionRecord.fetchAll(db, sql: """
@@ -106,7 +110,7 @@ extension LibraryIndex {
                 displayKind: display.kind, rating: row["rating"], isFavorite: row["isFavorite"],
                 isEdited: row["hasLightCraftEdits"] || vs.contains { $0.kind == .edit }, rotation: row["rotation"], badges: CellInfo.badges(versions: vs, display: display),
                 preview: display.isCloudOnly ? Self.preview(row["cloudPreview"], root: root) : nil, cloudState: states[id] ?? .none,
-                connectedFolder: row["connectedFolder"])
+                connectedFolder: row["connectedFolder"], connectedSymbol: row["connectedSymbol"])
         }
         return result
     }

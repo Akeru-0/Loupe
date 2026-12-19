@@ -124,6 +124,47 @@ import LoupeXMP
         #expect(await e.remove().photos == 0)  // not at once again
     }
 
+    @Test func aHeldPhotoThatIsMovedKeepsItsCloudFileUntilItIsDeleted() async throws {
+        let (e, data) = try await env()
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        #expect(await e.remove().photos == 1)
+        #expect(await e.library.move([try e.id("Trip/IMG_1")], toFolder: "Sea").isEmpty)
+        // The holding folder's record leads to the cloud's copy where it is.
+        #expect(FileManager.default.fileExists(atPath: e.cloud.url("Trip/IMG_1.jpg").path))
+        e.uptime.pass(days: 8)
+        let report = await e.remove()
+        #expect(report.deletedFiles == 1 && report.problem == nil && e.held().isEmpty)
+        // Then it follows the next move.
+        #expect(await e.library.move([try e.id("Sea/IMG_1")], toFolder: "").isEmpty)
+        #expect(FileManager.default.fileExists(atPath: e.cloud.url("IMG_1.jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: e.cloud.url("Trip").path))
+        try await e.library.downloadOriginals(of: e.id("IMG_1"), provider: e.provider)
+        #expect(e.bytes("IMG_1.jpg") == data && e.provider.downloads == ["IMG_1.jpg"])
+    }
+
+    @Test func aMovedCopyCountsOnlyOnceTheCloudConfirmsItAgain() async throws {
+        let (e, data) = try await env()
+        try e.lib.addJPEG("Sea/IMG_1.jpg", width: 50)  // the moved photo gets another name
+        try await e.backUp()
+        e.provider.notUploaded = ["IMG_1 (1).jpg"]
+        #expect(await e.library.move([try e.id("Trip/IMG_1")], toFolder: "Sea").isEmpty)
+        try await e.backUp()
+        #expect(FileManager.default.fileExists(atPath: e.cloud.url("Sea/IMG_1 (1).jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: e.cloud.url("Trip").path))
+        let record = try #require(try await UploadRow.all(e.index)["Sea/IMG_1 (1).jpg"])
+        #expect(record.cloudPath == "Sea/IMG_1 (1).jpg" && record.confirmedAt == nil)
+        let id = try e.id("Sea/IMG_1 (1)")
+        e.nextHour()
+        #expect(await e.remove(only: [id]).photos == 0)
+        #expect(e.bytes("Sea/IMG_1 (1).jpg") == data && e.held().isEmpty)
+
+        e.provider.notUploaded = []
+        try await e.backUp()
+        e.nextHour()
+        #expect(await e.remove(only: [id]).photos == 1)
+        #expect(e.held() == ["Sea/IMG_1 (1).jpg": data])
+    }
+
     @Test func deletingForGoodTakesTheHeldOriginalToTheTrash() async throws {
         let (e, data) = try await env()
         await e.remove()

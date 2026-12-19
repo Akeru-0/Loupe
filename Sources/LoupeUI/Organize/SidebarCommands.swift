@@ -136,7 +136,8 @@ struct OrganizeError: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-/// The sidebar's context menu for one item: Pin / Unpin; Change Icon… on albums, groups and smart albums; Nextcloud Link; Edit and
+/// The sidebar's context menu for one item: Pin / Unpin; Change Icon… on albums, groups and smart albums; Icon ▸ on
+/// connected folders; Nextcloud Link; Edit and
 /// Delete Smart Album… on smart albums; New Album… (inside it on groups and albums) and New Smart Album… on
 /// every item but devices; Rename… on albums and groups, Delete Album… on albums.
 struct SidebarItemMenu: View {
@@ -152,6 +153,9 @@ struct SidebarItemMenu: View {
         }
         if model.canChangeIcon(item) {
             Button("Change Icon…") { model.iconPickerItemID = item.id }  // the row shows the picker
+        }
+        if case .connectedFolder(let id) = item.scope, let folder = model.connectedFolders.first(where: { $0.id == id })?.folder {
+            ConnectedFolderIconMenu(folder: folder, model: model)
         }
         if let links = model.linkMenu(for: item) {
             Divider()
@@ -179,6 +183,24 @@ struct SidebarItemMenu: View {
             if item.isAlbum {
                 Divider()
                 Button("Delete Album…") { Task { await model.deleteAlbum(item) } }
+            }
+        }
+    }
+}
+
+/// Icon ▸ of a connected folder: Automatic (guessed from its name) or one of the icons, the current one checked.
+struct ConnectedFolderIconMenu: View {
+    let folder: ConnectedFolder
+    let model: AppModel
+
+    var body: some View {
+        Menu("Icon") {
+            Toggle("Automatic", isOn: Binding(get: { folder.icon == nil }, set: { _ in model.setConnectedFolderIcon(folder.id, nil) }))
+            Divider()
+            ForEach(ConnectedFolder.Icon.allCases, id: \.self) { icon in
+                Toggle(isOn: Binding(get: { folder.symbol == icon.symbol }, set: { _ in model.setConnectedFolderIcon(folder.id, icon) })) {
+                    Label(icon.title, systemImage: icon.symbol)
+                }
             }
         }
     }

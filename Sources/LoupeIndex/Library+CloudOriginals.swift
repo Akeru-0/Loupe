@@ -79,6 +79,7 @@ extension Library {
     func settleReturnedOriginals() async -> Bool {
         let root = location.rootURL
         var rescan: Set<String> = []
+        settleCloudMoves()
         do {
             for entry in cloud.all() {
                 var left = entry
@@ -166,8 +167,9 @@ extension Library {
     func moveGroupLocked(_ group: PhotoGroup, to destination: URL, key: String) throws -> PhotoGroup {
         let root = location.rootURL
         var recorded: [(from: String, to: String)] = []
+        let moved: PhotoGroup
         do {
-            return try FileOperations.moveGroup(
+            moved = try FileOperations.moveGroup(
                 group, to: destination, editMarkers: settings.editMarkers, reserved: cloud.names(inFolder: key)
             ) { absent in
                 let moves = absent.map {
@@ -180,6 +182,114 @@ extension Library {
             try? cloud.move(recorded.map { (from: $0.to, to: $0.from) })
             throw error
         }
+        moveCloudFiles(recorded)
+        return moved
+    }
+
+    /// After photos with files only in the cloud were moved in the library (`moves`: library paths), those files follow in
+    /// the upload folder to the names a backup gives the new paths, never over another file, and their records follow.
+    /// The cloud is asked again whether it has them. A file that can't be moved stays, and its records keep saying where it
+    /// is. Files Loupe didn't put there stay, and so do those that are being downloaded, that wait in the holding folder
+    /// (its records lead to them) or that were deleted (Recently Deleted).
+    ///
+    /// The new place is written down before anything is moved, with the old one (`movedFrom`), so that a crash in between
+    /// loses nothing: the file is at one of the two, and `settleCloudMoves` finds out which.
+    func moveCloudFiles(_ moves: [(from: String, to: String)]) {
+        guard !moves.isEmpty else { return }
+        let held = Set(holding.all().map(\.photo.entryID))
+        let deleted = LibrarySettings.recentlyDeletedFolderName
+        for entry in cloud.entries(withFiles: moves.map(\.to)) where !held.contains(entry.id) {
+            guard entry.folder != deleted, !entry.folder.hasPrefix(deleted + "/") else { continue }
+            let base = URL(fileURLWithPath: entry.cloudFolder, isDirectory: true)
+            let wanted = entry.files.indices.filter { i in
+                let file = entry.files[i]
+                return file.isOurs && file.movedFrom == nil && !CloudUploadPass.isNamed(file.cloudPath, for: file.path)
+                    && !downloading.contains(entry.cloudFolder, file.cloudPath)
+                    && MissingOriginal(cloudFolder: entry.cloudFolder, file: file).isAsRecorded
+            }
+            guard !wanted.isEmpty else { continue }
+            let recorded = recordedCloudPaths(inFolder: entry.cloudFolder)
+            // The photo's files share a number, as the backup gives them.
+            guard let n = (1...1000).first(where: { n in
+                wanted.allSatisfy { Self.isFree(CloudUploadPass.numbered(entry.files[$0].path, n), in: base, recorded: recorded) }
+            }) else { continue }
+            var moving = entry
+            for i in wanted {
+                moving.files[i].movedFrom = entry.files[i].cloudPath
+                moving.files[i].cloudPath = CloudUploadPass.numbered(entry.files[i].path, n)
+                moving.files[i].confirmedAt = nil
+            }
+            do { try cloud.save([moving]) } catch {
+                log("Could not move originals in the cloud: \(error.localizedDescription)")
+                continue
+            }
+            onCloudMoveStep(.recorded)
+            var done = moving
+            var moved: [(from: String, to: String)] = []
+            for i in wanted {
+                let from = entry.files[i].cloudPath, to = moving.files[i].cloudPath
+                var made: [String] = []
+                do {
+                    made = try CloudUploadPass.makeFolders(for: to, under: base)
+                    try Self.moveWithoutReplacing(Self.url(from, in: base), to: Self.url(to, in: base))
+                    moved.append((from, to))
+                } catch {
+                    CloudUploadPass.removeFolders(made, under: base)
+                    log("Could not move an original in the cloud: \(error.localizedDescription)")
+                    done.files[i] = entry.files[i]  // it is where it was
+                }
+                done.files[i].movedFrom = nil
+            }
+            onCloudMoveStep(.moved)
+            do {
+                try cloud.save([done]) { try LibraryIndex.moveCloudCopies($0, inFolder: entry.cloudFolder, moved) }
+            } catch {
+                // `moving` says where each file may be: the next scan settles it.
+                log("Could not record that originals were moved in the cloud: \(error.localizedDescription)")
+                continue
+            }
+            for move in moved { CloudUploadPass.removeEmptyFolders(above: move.from, under: base) }
+        }
+    }
+
+    /// After a move that was cut off: each file being moved is where it was or where it was going. The records say which.
+    func settleCloudMoves() {
+        for entry in cloud.all() where entry.files.contains(where: { $0.movedFrom != nil }) {
+            var settled = entry
+            var moved: [(from: String, to: String)] = []
+            for (i, file) in entry.files.enumerated() {
+                guard let from = file.movedFrom, !downloading.contains(entry.cloudFolder, file.cloudPath) else { continue }
+                settled.files[i].movedFrom = nil
+                // Found at neither place, it is recorded where it was, as the backup's record says.
+                if MissingOriginal(cloudFolder: entry.cloudFolder, file: settled.files[i]).isAsRecorded {
+                    moved.append((from, file.cloudPath))
+                } else {
+                    settled.files[i].cloudPath = from
+                }
+            }
+            guard settled != entry else { continue }
+            do {
+                try cloud.save([settled]) { try LibraryIndex.moveCloudCopies($0, inFolder: entry.cloudFolder, moved) }
+            } catch { log("Could not record where originals are in the cloud: \(error.localizedDescription)") }
+        }
+    }
+
+    /// The copies `upload_state` and the list of originals know in an upload folder, as `CloudUploadPass.key`.
+    private func recordedCloudPaths(inFolder folder: String) -> Set<String> {
+        let paths = (try? index.dbPool.read {
+            try String.fetchAll($0, sql: "SELECT cloudPath FROM upload_state WHERE folder = ?", arguments: [folder])
+        }) ?? []
+        return Set(paths.map(CloudUploadPass.key))
+            .union(cloud.all().filter { $0.cloudFolder == folder }.flatMap(\.files).map { CloudUploadPass.key($0.cloudPath) })
+    }
+
+    /// No file or folder in the upload folder has this name, in any case, and no record says one has.
+    private static func isFree(_ cloudPath: String, in base: URL, recorded: Set<String>) -> Bool {
+        guard !recorded.contains(CloudUploadPass.key(cloudPath)) else { return false }
+        let folder = url((cloudPath as NSString).deletingLastPathComponent, in: base)
+        let key = CloudUploadPass.key((cloudPath as NSString).lastPathComponent)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return !names.contains { CloudUploadPass.key($0) == key }
     }
 
     func removePreview(_ entry: CloudOriginal) {
@@ -207,7 +317,8 @@ extension Library {
         }
         // Not deleted yet: no download needed.
         await putBackHeld(ofPhoto: id)
-        let wanted = try await missingOriginals(of: id)
+        let wanted = try await startDownload(of: id)
+        defer { downloading.end(wanted.map { (folder: $0.cloudFolder, cloudPath: $0.file.cloudPath) }) }
         guard !wanted.isEmpty else { return }
         let size = wanted.reduce(0) { $0 + $1.file.size }
         // Both the cloud's copy and the one in the library take space for a while.
@@ -256,7 +367,12 @@ extension Library {
     struct MissingOriginal: Sendable {
         var cloudFolder: String
         var file: CloudOriginal.File
-        var cloudURL: URL { Library.url(file.cloudPath, in: URL(fileURLWithPath: cloudFolder, isDirectory: true)) }
+        /// Where the file is. While a move is unsettled, the old place if it isn't at the new one.
+        var cloudURL: URL {
+            let base = URL(fileURLWithPath: cloudFolder, isDirectory: true), url = Library.url(file.cloudPath, in: base)
+            guard let from = file.movedFrom, FileHash.stamp(url) == nil else { return url }
+            return Library.url(from, in: base)
+        }
 
         /// Still the copy that was recorded, going by size and time.
         var isAsRecorded: Bool {
@@ -310,6 +426,14 @@ extension Library {
     private func cloudCopy(of version: VersionRecord) -> URL? {
         let key = CloudRecords.key(version.path)
         return (try? missingOriginals(of: version.photoId))?.first { CloudRecords.key($0.file.path) == key }?.cloudURL
+    }
+
+    /// The files to download, which moves leave where they are from now on (`downloading`). In one step, so that no move
+    /// comes between.
+    private func startDownload(of id: Int64) throws -> [MissingOriginal] {
+        let wanted = try missingOriginals(of: id)
+        downloading.begin(wanted.map { (folder: $0.cloudFolder, cloudPath: $0.file.cloudPath) })
+        return wanted
     }
 
     func missingOriginals(of id: Int64) throws -> [MissingOriginal] {
@@ -409,11 +533,16 @@ extension Library {
         guard let stamp = FileHash.stamp(url) else { return }
         try index.dbPool.write { db in
             let old = try Row.fetchOne(
-                db, sql: "SELECT isEvicted, confirmedAt FROM upload_state WHERE folder = ? AND cloudPath = ?",
+                db, sql: "SELECT isEvicted, confirmedAt, cloudSize, cloudModified FROM upload_state WHERE folder = ? AND cloudPath = ?",
                 arguments: [cloudFolder, file.cloudPath])
+            let isThisCopy = old.map { $0["cloudSize"] == file.cloudSize && CloudUploadPass.sameTime($0["cloudModified"], file.cloudModified) }
             let wasEvicted: Bool = old?["isEvicted"] ?? true
-            // A copy that was found to be another file stays unconfirmed.
-            let confirmedAt: Double? = if let old, comparedSHA == nil { old["confirmedAt"] } else { file.confirmedAt }
+            // A copy that was found to be another file stays unconfirmed. One that was moved in the cloud is confirmed by the
+            // backup, at its new place.
+            let confirmedAt: Double? =
+                if let old, comparedSHA == nil { old["confirmedAt"] } else {
+                    file.confirmedAt ?? (isThisCopy == true ? old?["confirmedAt"] : nil)
+                }
             try db.execute(
                 sql: "DELETE FROM upload_state WHERE folder = ? AND (cloudPath = ? OR path = ?)",
                 arguments: [cloudFolder, file.cloudPath, file.path])
@@ -486,6 +615,11 @@ extension Library {
         NotificationCenter.default.post(name: Library.cloudStateDidChange, object: self)
         return wasDownloaded ? .repairedByDownloading : .repaired
     }
+}
+
+/// A move of copies in the upload folder (tests stop there): the new places are written down, the files are moved.
+enum CloudMoveStep: Equatable, Sendable {
+    case recorded, moved
 }
 
 extension CloudOriginalError {

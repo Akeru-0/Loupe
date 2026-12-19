@@ -57,6 +57,7 @@ import Observation
     private var changeObserver: (any NSObjectProtocol)?
     private var scrollObserver: (any NSObjectProtocol)?
     private var cloudObserver: (any NSObjectProtocol)?
+    private var connectedObserver: (any NSObjectProtocol)?
 
     init(model: AppModel) {
         self.model = model
@@ -69,6 +70,7 @@ import Observation
     deinit {
         if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
         if let cloudObserver { NotificationCenter.default.removeObserver(cloudObserver) }
+        if let connectedObserver { NotificationCenter.default.removeObserver(connectedObserver) }
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
     }
 
@@ -112,6 +114,12 @@ import Observation
         changeObserver = NotificationCenter.default.addObserver(forName: Library.didChange, object: nil, queue: .main) {
             [weak self] _ in
             // Ratings, favorites, edits or versions may have changed without the sections changing.
+            MainActor.assumeIsolated { self?.scheduleRefresh(full: true) }
+        }
+        // A connected folder's icon is on its photos.
+        connectedObserver = NotificationCenter.default.addObserver(
+            forName: Library.connectedFoldersDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
             MainActor.assumeIsolated { self?.scheduleRefresh(full: true) }
         }
         cloudObserver = NotificationCenter.default.addObserver(

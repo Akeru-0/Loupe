@@ -41,6 +41,22 @@ final class RemovalCloud: CloudProvider, @unchecked Sendable {
     }
 }
 
+/// A row of `upload_state`, for tests.
+struct UploadRow: Codable, FetchableRecord, Sendable {
+    var path: String
+    var cloudPath: String
+    var isOurs: Bool
+    var confirmedAt: Double?
+    var sha256: String?
+
+    /// By library path.
+    static func all(_ index: LibraryIndex) async throws -> [String: UploadRow] {
+        try await index.dbPool.read { db in
+            Dictionary(uniqueKeysWithValues: try UploadRow.fetchAll(db, sql: "SELECT * FROM upload_state").map { ($0.path, $0) })
+        }
+    }
+}
+
 /// The Mac's uptime as the test says.
 final class FakeUptime: @unchecked Sendable {
     private let lock = NSLock()
@@ -68,6 +84,8 @@ final class RemovalEnv {
     let registry: FeatureRegistry
     /// Days from today, so that photos made now are old.
     var day = 60.0
+    /// Called when the backup has moved a copy and not written it down yet.
+    var onMove: @Sendable (CloudMoveStep) -> Void = { _ in }
 
     init(registry: FeatureRegistry = FeatureRegistry()) async throws {
         (lib, cloud) = (try TestLibrary(), try TestLibrary())
@@ -126,7 +144,10 @@ final class RemovalEnv {
         _ = await library.initialSync()
         var limits = CloudUploadLimits()
         (limits.stallTimeout, limits.pollInterval, limits.slowestUpload) = (.milliseconds(20), .milliseconds(5), 1e12)
-        _ = try await CloudUploader(index: index, root: lib.root, destination: cloud.root, provider: provider, limits: limits).run()
+        _ = try await CloudUploader(
+            index: index, root: lib.root, destination: cloud.root, provider: provider, limits: limits,
+            speed: CloudUploadSpeed(bytesPerSecond: nil), time: .system(), onMove: onMove
+        ).run()
     }
 
     @discardableResult
@@ -229,7 +250,7 @@ extension RemovalEnv {
         guard let data = try? Data(contentsOf: manifest), let manifest = try? CloudManifest(data: data) else { return [] }
         return Set(manifest.photos.flatMap { entry in
             entry.files.compactMap { file in
-                let url = Library.url(file.cloudPath, in: URL(fileURLWithPath: entry.cloudFolder))
+                let url = Library.MissingOriginal(cloudFolder: entry.cloudFolder, file: file).cloudURL
                 guard let sha = try? FileHash.sha256(of: url), sha == file.sha256 else { return nil }
                 return try? Data(contentsOf: url)
             }

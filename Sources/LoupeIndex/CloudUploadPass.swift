@@ -67,6 +67,7 @@ final class CloudUploadPass {
     private let progress: @Sendable (CloudUploadProgress) -> Void
     private let tracksUploads: Bool
     private let covering: Set<String>
+    private let onMove: @Sendable (CloudMoveStep) -> Void
 
     private var report = CloudUploadReport()
     private var current = Set<String>()
@@ -78,6 +79,11 @@ final class CloudUploadPass {
     private var names: [String: [String: [String]]] = [:]
     /// Loupe's copies that aren't confirmed yet, and when to ask about them first: a sync app needs a moment to notice.
     private var waiting: [String: Duration] = [:]
+    /// Records of Loupe's copies whose files aren't in the library any more, by size: a file that was moved takes its
+    /// copy along instead of being uploaded again. Each goes to one file at most.
+    private var moved: [Int64: [String]] = [:]
+    /// The files in Recently Deleted, by size. A copy with the content of one stays: it may be the deleted photo's.
+    private var deleted: [Int64: [String]] = [:]
     private let speed: CloudUploadSpeed
     private let time: CloudUploadTime
     /// The last copy made, which the speed limit spaces the next one from.
@@ -92,8 +98,9 @@ final class CloudUploadPass {
     init(
         index: LibraryIndex, root: URL, destination: URL, folder: String, provider: any CloudProvider,
         limits: CloudUploadLimits, speed: CloudUploadSpeed, time: CloudUploadTime, covering: Set<String> = [],
-        progress: @escaping @Sendable (CloudUploadProgress) -> Void
+        onMove: @escaping @Sendable (CloudMoveStep) -> Void = { _ in }, progress: @escaping @Sendable (CloudUploadProgress) -> Void
     ) {
+        self.onMove = onMove
         self.index = index
         self.root = root
         self.destination = destination
@@ -115,6 +122,10 @@ final class CloudUploadPass {
         report.total = current.count
         shown.total = current.count
         try loadRecords()
+        for record in records.values where !current.contains(record.path) && record.isOurs && record.sha256 != nil {
+            moved[record.size, default: []].append(record.path)
+        }
+        if !moved.isEmpty { deleted = try deletedFiles() }
         removeStaleTempFiles()
         do {
             if tracksUploads { try evictAgain(Array(records.keys)) }  // refused in an earlier pass
@@ -218,6 +229,7 @@ final class CloudUploadPass {
     /// Copies the file to a hidden temp name, checks the bytes, then puts it in place.
     private func upload(_ file: String, _ stamp: Stamp, _ number: Int, _ planned: Slot) async throws {
         if case .same(let cloudPath, let cloud, let sha) = planned { return try recordFound(file, stamp, cloudPath, cloud, sha) }
+        if case .free(let cloudPath) = planned, try await takeCopyAlong(file, stamp, number, to: cloudPath) { return }
         try await makeRoom(for: stamp.size)
         try checkFolderIsThere()  // or it would be created
         let start = time.now()
@@ -261,6 +273,101 @@ final class CloudUploadPass {
                 throw CocoaError(.fileWriteFileExists)
             }
             (number, slot) = next
+        }
+    }
+
+    /// Moves Loupe's copy of a file that has left the library to `cloudPath`, if it has the content of `file`: the file
+    /// was moved or renamed. The copy isn't read (it may be online-only), only its record. It never replaces a file: if
+    /// the name is taken meanwhile, it gets the next free one. The cloud confirms it again before it counts. False: there
+    /// is no such copy, so the file is uploaded.
+    private func takeCopyAlong(_ file: String, _ stamp: Stamp, _ number: Int, to cloudPath: String) async throws -> Bool {
+        guard let paths = moved[stamp.size], !paths.isEmpty else { return false }
+        let sha = try FileHash.sha256(of: Self.url(file, under: root), uncached: true)
+        for path in deleted[stamp.size] ?? [] {
+            let url = Self.url(path, under: root)
+            if try index.cachedSHA256(of: url, hasher: { try FileHash.sha256(of: $0) }) == sha { return false }
+        }
+        let name = Self.key((file as NSString).lastPathComponent)
+        // One of the same name first, as a moved file keeps its name; then the newest.
+        let candidates = paths.sorted { a, b in
+            let (sameA, sameB) = (Self.key((a as NSString).lastPathComponent) == name, Self.key((b as NSString).lastPathComponent) == name)
+            if sameA != sameB { return sameA }
+            return (records[a]?.uploadedAt ?? 0) > (records[b]?.uploadedAt ?? 0)
+        }
+        guard let old = try candidates.first(where: { path in
+            guard let record = records[path], record.isOurs, record.sha256 == sha, record.size == stamp.size,
+                owners[Self.key(record.cloudPath)] == path, !current.contains(path),
+                FileHash.stamp(Self.url(path, under: root)) == nil,  // gone from there
+                let cloud = FileHash.stamp(Self.url(record.cloudPath, under: destination)), record.isAsLeft(cloud)
+            else { return false }
+            return try !isOnlyCopy(record.cloudPath)
+        }), let record = records[old] else { return false }
+        moved[stamp.size]?.removeAll { $0 == old }
+        try checkFolderIsThere()  // or it would be created
+        var (number, target) = (number, cloudPath)
+        while true {
+            try Task.checkCancellation()
+            var made: [String] = []
+            do {
+                made = try Self.makeFolders(for: target, under: destination)
+                try Library.moveWithoutReplacing(Self.url(record.cloudPath, under: destination), to: Self.url(target, under: destination))
+                break
+            } catch CloudOriginalError.nameTaken {
+                Self.removeFolders(made, under: destination)
+                names = [:]
+                let next = try await nextSlot(file, stamp, from: number)
+                guard case .free(let again) = next.slot, again != target else { return false }
+                (number, target) = (next.number, again)
+            } catch {
+                Self.removeFolders(made, under: destination)
+                return false
+            }
+        }
+        onMove(.moved)
+        var copy = record
+        (copy.path, copy.size, copy.modified, copy.cloudPath, copy.confirmedAt) = (file, stamp.size, stamp.modified, target, nil)
+        do { try write(removing: record, adding: copy) } catch {  // the record stays, so the copy goes back
+            let (moved, back) = (Self.url(target, under: destination), Self.url(record.cloudPath, under: destination))
+            try? Library.moveWithoutReplacing(moved, to: back)
+            throw error
+        }
+        records[old] = nil
+        owners[Self.key(record.cloudPath)] = nil
+        waiting[old] = nil
+        refused.remove(old)
+        records[file] = copy
+        owners[Self.key(target)] = file
+        names = [:]
+        Self.removeEmptyFolders(above: record.cloudPath, under: destination)
+        if tracksUploads { waiting[file] = time.now() + limits.pollInterval }
+        noteProgress()
+        return true
+    }
+
+    /// Makes the folders `cloudPath` is in. Returns those it made, the outermost first.
+    static func makeFolders(for cloudPath: String, under destination: URL) throws -> [String] {
+        var made: [String] = []
+        var folder = (cloudPath as NSString).deletingLastPathComponent
+        while !folder.isEmpty, !FileManager.default.fileExists(atPath: url(folder, under: destination).path) {
+            made.insert(folder, at: 0)
+            folder = (folder as NSString).deletingLastPathComponent
+        }
+        try FileManager.default.createDirectory(
+            at: url((cloudPath as NSString).deletingLastPathComponent, under: destination), withIntermediateDirectories: true)
+        return made
+    }
+
+    /// Removes folders `makeFolders` made, if nothing was put in them.
+    static func removeFolders(_ made: [String], under destination: URL) {
+        for folder in made.reversed() { rmdir(url(folder, under: destination).path) }
+    }
+
+    /// Removes the folders around `cloudPath` that are empty now, the deepest first; never the upload folder itself, nor
+    /// a folder with anything in it.
+    static func removeEmptyFolders(above cloudPath: String, under destination: URL) {
+        var folder = (cloudPath as NSString).deletingLastPathComponent
+        while !folder.isEmpty, rmdir(url(folder, under: destination).path) == 0 {
+            folder = (folder as NSString).deletingLastPathComponent
         }
     }
 
@@ -326,13 +433,21 @@ final class CloudUploadPass {
     }
 
     /// `Trip/IMG_1.jpg`, then `Trip/IMG_1 (2).jpg`, `Trip/IMG_1 (3).jpg`…
-    private static func numbered(_ path: String, _ number: Int) -> String {
+    static func numbered(_ path: String, _ number: Int) -> String {
         guard number > 1 else { return path }
         let ext = (path as NSString).pathExtension
         return "\((path as NSString).deletingPathExtension) (\(number))" + (ext.isEmpty ? "" : ".\(ext)")
     }
 
     static func key(_ path: String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
+
+    /// Whether `cloudPath` is a name `numbered` gives `path`.
+    static func isNamed(_ cloudPath: String, for path: String) -> Bool {
+        if key(cloudPath) == key(path) { return true }
+        guard let match = (cloudPath as NSString).deletingPathExtension.firstMatch(of: /\ \((\d+)\)$/), let n = Int(match.1)
+        else { return false }
+        return key(numbered(path, n)) == key(cloudPath)
+    }
 
     /// Also if one of the times is the other in whole seconds, which is all some servers and volumes keep.
     static func sameTime(_ a: Double, _ b: Double) -> Bool {
@@ -526,6 +641,15 @@ final class CloudUploadPass {
             record.isEvicted = old.isEvicted
             waiting[file] = waiting.removeValue(forKey: owner)
             try forget(old)
+        } else if let old = try movedHere(file, stamp, cloud) {
+            // Loupe moved it here, and was cut off before it wrote that down. Confirmed again, as after any move.
+            record.isOurs = true
+            record.sha256 = old.sha256
+            record.uploadedAt = old.uploadedAt
+            if tracksUploads { waiting[file] = time.now() + limits.pollInterval }
+            moved[old.size]?.removeAll { $0 == old.path }
+            waiting[old.path] = nil
+            try forget(old)
         }
         if tracksUploads, record.confirmedAt == nil, !record.isOurs,
             provider.isUploaded(Self.url(cloudPath, under: destination))
@@ -535,6 +659,18 @@ final class CloudUploadPass {
         try save(record)
     }
 
+    /// Loupe's record of a copy that isn't where it was, with what was found at another place (size and time) and the
+    /// content of `file`: the copy was moved there.
+    private func movedHere(_ file: String, _ stamp: Stamp, _ cloud: Stamp) throws -> Record? {
+        let paths = (moved[stamp.size] ?? []).filter { path in
+            guard let record = records[path], record.isOurs, record.isAsLeft(cloud), !current.contains(path) else { return false }
+            return FileHash.stamp(Self.url(record.cloudPath, under: destination)) == nil
+        }
+        guard !paths.isEmpty else { return nil }
+        let sha = try FileHash.sha256(of: Self.url(file, under: root), uncached: true)
+        return paths.lazy.compactMap { self.records[$0] }.first { $0.sha256 == sha }
+    }
+
     // These write synchronously: an asynchronous write fails once the task is cancelled, and a file that was just put
     // in place would not be known as Loupe's.
 
@@ -542,6 +678,13 @@ final class CloudUploadPass {
         try index.dbPool.write { try record.insert($0) }
         records[record.path] = record
         owners[Self.key(record.cloudPath)] = record.path
+    }
+
+    private func write(removing old: Record, adding new: Record) throws {
+        try index.dbPool.write { db in
+            _ = try old.delete(db)
+            try new.insert(db)
+        }
     }
 
     private func forget(_ record: Record) throws {
@@ -639,6 +782,19 @@ final class CloudUploadPass {
                 try? fm.removeItem(at: temp)
             }
         }
+    }
+
+    /// The versions in Recently Deleted, by size.
+    private func deletedFiles() throws -> [Int64: [String]] {
+        let name = LibrarySettings.recentlyDeletedFolderName
+        let rows = try index.dbPool.read { db in
+            try Row.fetchAll(
+                db, sql: """
+                    SELECT v.path, v.size FROM version v JOIN photo p ON p.id = v.photoId \
+                    WHERE p.folderPath = ? OR p.folderPath LIKE ? ESCAPE '\\'
+                    """, arguments: [name, LibraryIndex.escapeLike(name) + "/%"])
+        }
+        return Dictionary(grouping: rows, by: { $0["size"] as Int64 }).mapValues { $0.map { $0["path"] as String } }
     }
 
     /// Every version and each photo's sidecar, outside Recently Deleted and connected folders. Not a version whose content

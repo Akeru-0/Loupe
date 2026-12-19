@@ -127,8 +127,8 @@ final class CloudRecords: @unchecked Sendable {
 
     // MARK: - Changing
 
-    /// Adds entries, or changes the ones with the same id.
-    func save(_ changed: [CloudOriginal]) throws {
+    /// Adds entries, or changes the ones with the same id. `alongside` changes the index in the same transaction.
+    func save(_ changed: [CloudOriginal], alongside: (Database) throws -> Void = { _ in }) throws {
         guard !changed.isEmpty else { return }
         try lock.withLock {
             load()
@@ -138,7 +138,7 @@ final class CloudRecords: @unchecked Sendable {
                 entries = before
                 throw error
             }
-            try index.setCloudEntries(changed, replacing: changed.map(\.id))
+            try index.setCloudEntries(changed, replacing: changed.map(\.id), alongside: alongside)
         }
     }
 
@@ -269,7 +269,9 @@ extension LibraryIndex {
     }
 
     /// Replaces the entries with these ids (nil: all) by `entries`.
-    func setCloudEntries(_ entries: [CloudOriginal], replacing ids: [String]?) throws {
+    func setCloudEntries(
+        _ entries: [CloudOriginal], replacing ids: [String]?, alongside: (Database) throws -> Void = { _ in }
+    ) throws {
         let encoder = JSONEncoder()
         let texts = try entries.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
         try dbPool.write { db in
@@ -280,13 +282,16 @@ extension LibraryIndex {
             }
             for (entry, text) in zip(entries, texts) {
                 try db.execute(sql: "INSERT INTO cloud_only(id, entry) VALUES (?, ?)", arguments: [entry.id, text])
+                // A file being moved is protected at both places.
                 for file in entry.files {
-                    try db.execute(
-                        sql: "INSERT INTO cloud_only_file(entryId, path, size, sha256, folder, cloudKey) VALUES (?, ?, ?, ?, ?, ?)",
-                        arguments: [entry.id, file.path, file.size, file.sha256, entry.cloudFolder,
-                                    CloudUploadPass.key(file.cloudPath)])
+                    for cloudPath in [file.cloudPath] + (file.movedFrom.map { [$0] } ?? []) {
+                        try db.execute(
+                            sql: "INSERT INTO cloud_only_file(entryId, path, size, sha256, folder, cloudKey) VALUES (?, ?, ?, ?, ?, ?)",
+                            arguments: [entry.id, file.path, file.size, file.sha256, entry.cloudFolder, CloudUploadPass.key(cloudPath)])
+                    }
                 }
             }
+            try alongside(db)
         }
     }
 
@@ -297,6 +302,18 @@ extension LibraryIndex {
                 try db.execute(
                     sql: "UPDATE OR REPLACE upload_state SET path = ? WHERE path = ?", arguments: [move.to, move.from])
             }
+        }
+    }
+
+    /// Copies of originals that aren't on this Mac were moved in the upload folder. The cloud is asked again whether it
+    /// has them. Older records of the new places are stale: nothing was there.
+    static func moveCloudCopies(_ db: Database, inFolder folder: String, _ moves: [(from: String, to: String)]) throws {
+        for move in moves {
+            try db.execute(
+                sql: "DELETE FROM upload_state WHERE folder = ? AND cloudPath = ?", arguments: [folder, move.to])
+            try db.execute(
+                sql: "UPDATE upload_state SET cloudPath = ?, confirmedAt = NULL WHERE folder = ? AND cloudPath = ?",
+                arguments: [move.to, folder, move.from])
         }
     }
 

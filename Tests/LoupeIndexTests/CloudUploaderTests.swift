@@ -701,6 +701,219 @@ private final class FakeTime: @unchecked Sendable {
         #expect(e.cloudFiles() == (before + ["Trip/IMG_1 (2).xmp"]).sorted())
     }
 
+    // MARK: - Moves
+
+    private func uploadState(_ e: Env) async throws -> [String: UploadRow] { try await UploadRow.all(e.library.index) }
+
+    private func isFolder(_ e: Env, _ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: e.cloud.appendingPathComponent(path).path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    @Test(arguments: ["Loupe", "Finder"]) func aMovedPhotoTakesItsCopyAlong(by mover: String) async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try e.lib.addSidecar("Trip/IMG_1.xmp", rating: 2)
+        try e.lib.addFile("Trip/IMG_2.jpg", bytes: Data("two".utf8))
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 3)
+
+        if mover == "Loupe" {
+            #expect(await e.library.move([try #require(try e.library.index.photo(key: "Trip/IMG_1")?.id)], toFolder: "Sea").isEmpty)
+        } else {
+            for name in ["IMG_1.jpg", "IMG_1.xmp"] {
+                try FileManager.default.moveItem(at: e.lib.url("Trip/" + name), to: e.lib.url("Sea/" + name))
+            }
+            _ = await e.library.initialSync()
+        }
+        let report = try await e.upload()
+        #expect(report.uploaded == 0 && report.failed == 0 && report.paused == nil)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg", "Sea/IMG_1.xmp", "Trip/IMG_2.jpg"])
+        let records = try await uploadState(e)
+        #expect(records.keys.sorted() == ["Sea/IMG_1.jpg", "Sea/IMG_1.xmp", "Trip/IMG_2.jpg"])
+        #expect(records["Sea/IMG_1.jpg"]?.cloudPath == "Sea/IMG_1.jpg" && records["Sea/IMG_1.jpg"]?.isOurs == true)
+        // Confirmed again at its new place, then made online-only there.
+        #expect(records["Sea/IMG_1.jpg"]?.confirmedAt != nil)
+        #expect(e.provider.evicted.filter { $0.hasPrefix("Sea/") } == ["Sea/IMG_1.jpg", "Sea/IMG_1.xmp"])
+        #expect(e.cloudText("Sea/IMG_1.jpg") == "one")
+        #expect(try await e.upload().uploaded == 0)
+    }
+
+    @Test(arguments: ["Loupe", "Finder"]) func aRenamedFolderIsRenamedInTheCloudAndTheEmptyOneGoes(by mover: String) async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try e.lib.addSidecar("Trip/IMG_1.xmp")
+        try e.lib.addFile("Trip/Day 2/IMG_2.jpg", bytes: Data("two".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 3)
+
+        if mover == "Loupe" {
+            #expect(try await e.library.renameFolder("Trip", to: "Iceland") == "Iceland")
+        } else {
+            try FileManager.default.moveItem(at: e.lib.url("Trip"), to: e.lib.url("Iceland"))
+            _ = await e.library.initialSync()
+        }
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["Iceland/Day 2/IMG_2.jpg", "Iceland/IMG_1.jpg", "Iceland/IMG_1.xmp"])
+        #expect(!isFolder(e, "Trip"))
+    }
+
+    @Test func aFolderWithAnythingElseInItStays() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        try e.addCloudFile("Trip/.DS_Store", "theirs")
+        try FileManager.default.moveItem(at: e.lib.url("Trip/IMG_1.jpg"), to: e.lib.url("Sea/IMG_1.jpg"))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg", "Trip/.DS_Store"])
+        // Nor the upload folder itself.
+        try FileManager.default.moveItem(at: e.lib.url("Sea/IMG_1.jpg"), to: e.lib.url("IMG_1.jpg"))
+        try e.lib.remove("Sea")
+        try FileManager.default.removeItem(at: e.cloud.appendingPathComponent("Trip"))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["IMG_1.jpg"] && !isFolder(e, "Sea"))
+        try FileManager.default.moveItem(at: e.lib.url("IMG_1.jpg"), to: e.lib.url("Trip/IMG_1.jpg"))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["Trip/IMG_1.jpg"] && isFolder(e, ""))
+    }
+
+    @Test func aMovedCopyNeverReplacesAFileAndGetsTheNextName() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try e.lib.addSidecar("Trip/IMG_1.xmp")
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 2)
+        try e.addCloudFile("Sea/IMG_1.jpg", "somebody else's")
+
+        #expect(await e.library.move([try #require(try e.library.index.photo(key: "Trip/IMG_1")?.id)], toFolder: "Sea").isEmpty)
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["Sea/IMG_1 (2).jpg", "Sea/IMG_1 (2).xmp", "Sea/IMG_1.jpg"])
+        #expect(e.cloudText("Sea/IMG_1.jpg") == "somebody else's" && e.cloudText("Sea/IMG_1 (2).jpg") == "one")
+        #expect(try await e.cloudPath(of: "Sea/IMG_1.jpg") == "Sea/IMG_1 (2).jpg")
+    }
+
+    @Test func aChangedFileIsUploadedAndTheOldCopyStays() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        try FileManager.default.moveItem(at: e.lib.url("Trip/IMG_1.jpg"), to: e.lib.url("Sea/IMG_1.jpg"))
+        try Data("two".utf8).write(to: e.lib.url("Sea/IMG_1.jpg"))  // the same size
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg", "Trip/IMG_1.jpg"])
+        #expect(e.cloudText("Trip/IMG_1.jpg") == "one" && e.cloudText("Sea/IMG_1.jpg") == "two")
+    }
+
+    @Test func onlyLoupesCopyAsItLeftItIsMoved() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        try e.lib.addFile("Trip/IMG_2.jpg", bytes: Data("two".utf8))
+        try e.addCloudFile("Trip/IMG_2.jpg", "two")  // found there, not uploaded
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        let ours = e.cloud.appendingPathComponent("Trip/IMG_1.jpg")
+        chmod(ours.path, 0o644)
+        try e.setModified(ours, Date(timeIntervalSince1970: 1000))  // touched in the cloud since
+        for name in ["IMG_1.jpg", "IMG_2.jpg"] {
+            try FileManager.default.moveItem(at: e.lib.url("Trip/" + name), to: e.lib.url("Sea/" + name))
+        }
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 2)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg", "Sea/IMG_2.jpg", "Trip/IMG_1.jpg", "Trip/IMG_2.jpg"])
+    }
+
+    @Test func twoFilesWithTheSameContentShareNoCopy() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        try FileManager.default.createDirectory(at: e.lib.url("Sea"), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: e.lib.url("Trip/IMG_1.jpg"), to: e.lib.url("Sea/IMG_1.jpg"))
+        try FileManager.default.moveItem(at: e.lib.url("Trip/IMG_1.jpg"), to: e.lib.url("Hill.jpg"))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        #expect(e.cloudFiles() == ["Hill.jpg", "Sea/IMG_1.jpg"])
+        let records = try await uploadState(e)
+        #expect(Set(records.values.map(\.cloudPath)) == ["Hill.jpg", "Sea/IMG_1.jpg"])
+    }
+
+    @Test func aMoveCutOffBeforeItWasWrittenDownIsStillLoupes() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        try FileManager.default.moveItem(at: e.lib.url("Trip"), to: e.lib.url("Sea"))
+        _ = await e.library.initialSync()
+        // As a pass leaves it when it stops right after moving the copy.
+        try FileManager.default.moveItem(at: e.cloud.appendingPathComponent("Trip"), to: e.cloud.appendingPathComponent("Sea"))
+        #expect(try await e.upload().uploaded == 0)
+        let records = try await uploadState(e)
+        #expect(records.keys.sorted() == ["Sea/IMG_1.jpg"])
+        let record = try #require(records["Sea/IMG_1.jpg"])
+        #expect(record.isOurs && record.sha256 != nil && record.confirmedAt != nil)
+        #expect(e.provider.evicted == ["Sea/IMG_1.jpg", "Trip/IMG_1.jpg"])
+    }
+
+    @Test func aCopyOfADeletedFileStaysForItsTwin() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        #expect(await e.library.delete([try #require(try e.library.index.photo(key: "Trip/IMG_1")?.id)]).isEmpty)
+        try e.lib.addFile("Sea/IMG_1.jpg", bytes: Data("one".utf8))  // the same file, imported again
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg", "Trip/IMG_1.jpg"])
+    }
+
+    @Test func aDeletedPhotosCopyStays() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        #expect(await e.library.delete([try #require(try e.library.index.photo(key: "Trip/IMG_1")?.id)]).isEmpty)
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.cloudFiles() == ["Trip/IMG_1.jpg"])
+    }
+
+    @Test func aMovedCopyIsConfirmedAgainBeforeItCounts() async throws {
+        let e = try Env()
+        try e.lib.addFile("Trip/IMG_1.jpg", bytes: Data("one".utf8))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 1)
+        try FileManager.default.moveItem(at: e.lib.url("Trip"), to: e.lib.url("Sea"))
+        _ = await e.library.initialSync()
+        e.provider.confirmsAfter = nil  // the sync app is closed
+        var limits = Env.limits
+        limits.stallTimeout = .milliseconds(50)
+        let report = try await e.upload(limits)
+        #expect(report.uploaded == 0 && report.paused == .noConfirmation)
+        #expect(e.cloudFiles() == ["Sea/IMG_1.jpg"])
+        let record = try #require(try await uploadState(e)["Sea/IMG_1.jpg"])
+        #expect(record.confirmedAt == nil && record.isOurs && record.sha256 != nil)
+        func removable() throws -> Int {
+            try e.library.index.removable(
+                folder: CloudUploader.recordedPath(of: e.cloud), days: 30, root: e.lib.root, now: Date(), ignoringAge: true
+            ).free.count
+        }
+        #expect(try removable() == 0)
+
+        e.provider.confirmsAfter = 1
+        #expect(try await e.upload().paused == nil)
+        #expect(try await uploadState(e)["Sea/IMG_1.jpg"]?.confirmedAt != nil)
+        #expect(try removable() == 1)
+    }
+
     // MARK: - Locked originals, temp files, cancelling
 
     @Test func lockedOriginalsUploadAndStayLocked() async throws {

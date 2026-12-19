@@ -39,6 +39,13 @@ private struct ConnectedFolderRow: View {
                     .onSubmit(rename)
                 Button("Remove") { Task { await model.disconnectFolder(status.id) } }
             }
+            Picker("Icon", selection: Binding(
+                get: { status.folder.icon }, set: { model.setConnectedFolderIcon(status.id, $0) }
+            )) {
+                Text("Automatic (\(ConnectedFolder.Icon.guess(fromName: status.folder.name).title))").tag(ConnectedFolder.Icon?.none)
+                Divider()
+                ForEach(ConnectedFolder.Icon.allCases, id: \.self) { Label($0.title, systemImage: $0.symbol).tag(Optional($0)) }
+            }
             Toggle("Show in Library", isOn: Binding(
                 get: { status.folder.showsInLibrary }, set: { model.setConnectedFolder(status.id, showsInLibrary: $0) }))
             if let note = status.note {
