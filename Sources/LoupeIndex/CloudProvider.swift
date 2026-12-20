@@ -16,10 +16,31 @@ public protocol CloudProvider: Sendable {
     func download(
         _ file: URL, to destination: URL, timeout: Duration, progress: @escaping @Sendable (Double) -> Void
     ) async throws
+    /// Whether both folders are in the same cloud (one File Provider domain on one volume), so that renaming a file from
+    /// one into the other is a move on the server: nothing is uploaded or downloaded.
+    func isSameCloud(_ a: URL, _ b: URL) -> Bool
 }
 
 extension CloudProvider {
     public func isOnlineOnly(_ file: URL) -> Bool { false }
+
+    public func isSameCloud(_ a: URL, _ b: URL) -> Bool {
+        guard let domain = Self.cloudDomain(of: a), domain == Self.cloudDomain(of: b) else { return false }
+        var sa = stat(), sb = stat()
+        return stat(a.path, &sa) == 0 && stat(b.path, &sb) == 0 && sa.st_dev == sb.st_dev
+    }
+
+    /// The folder a File Provider domain keeps on this Mac (`~/Library/CloudStorage/<domain>`, or an iCloud Drive
+    /// container in `~/Library/Mobile Documents`), by the real path; nil for a folder in none.
+    static func cloudDomain(of url: URL) -> String? {
+        guard let real = realpath(url.path, nil) else { return nil }
+        defer { free(real) }
+        let parts = URL(fileURLWithPath: String(cString: real)).pathComponents
+        for (i, part) in parts.enumerated() where i > 0 && i + 1 < parts.count && parts[i - 1] == "Library" {
+            if part == "CloudStorage" || part == "Mobile Documents" { return parts[...(i + 1)].joined(separator: "/") }
+        }
+        return nil
+    }
 
     public func download(
         _ file: URL, to destination: URL, timeout: Duration, progress: @escaping @Sendable (Double) -> Void

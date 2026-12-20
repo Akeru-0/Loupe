@@ -78,7 +78,7 @@ extension Library {
     @discardableResult
     func settleReturnedOriginals() async -> Bool {
         let root = location.rootURL
-        var rescan: Set<String> = []
+        var rescan = settlePhoneMoves()
         settleCloudMoves()
         do {
             for entry in cloud.all() {
@@ -294,7 +294,7 @@ extension Library {
     }
 
     /// The copies `upload_state` and the list of originals know in an upload folder, as `CloudUploadPass.key`.
-    private func recordedCloudPaths(inFolder folder: String) -> Set<String> {
+    func recordedCloudPaths(inFolder folder: String) -> Set<String> {
         let paths = (try? index.dbPool.read {
             try String.fetchAll($0, sql: "SELECT cloudPath FROM upload_state WHERE folder = ?", arguments: [folder])
         }) ?? []
@@ -303,7 +303,7 @@ extension Library {
     }
 
     /// No file or folder in the upload folder has this name, in any case, and no record says one has.
-    private static func isFree(_ cloudPath: String, in base: URL, recorded: Set<String>) -> Bool {
+    static func isFree(_ cloudPath: String, in base: URL, recorded: Set<String>) -> Bool {
         guard !recorded.contains(CloudUploadPass.key(cloudPath)) else { return false }
         let folder = url((cloudPath as NSString).deletingLastPathComponent, in: base)
         let key = CloudUploadPass.key((cloudPath as NSString).lastPathComponent)
@@ -359,9 +359,10 @@ extension Library {
             let temp = downloads.appendingPathComponent(UUID().uuidString)
             fetched.append((one, temp))
             do {
-                try await fetch(one, to: temp, provider: provider) { fraction in
+                let sha = try await fetch(one, to: temp, provider: provider) { fraction in
                     progress(bytes.update { $0.report(fraction) })
                 }
+                fetched[fetched.count - 1].wanted.file.sha256 = sha  // learned, if it wasn't known
             } catch let error as CloudOriginalError {
                 guard error.isOnlyAbout(one) else { throw error }
                 damage = damage ?? error
@@ -467,9 +468,10 @@ extension Library {
         }
     }
 
+    /// Returns the downloaded file's SHA-256.
     private nonisolated func fetch(
         _ original: MissingOriginal, to temp: URL, provider: any CloudProvider, progress: @escaping @Sendable (Double) -> Void
-    ) async throws {
+    ) async throws -> String {
         let cloudURL = original.cloudURL, file = original.file
         guard let stamp = FileHash.stamp(cloudURL) else {
             cloudActivity.error(.download, "Couldn't download \(file.path): the cloud's copy \(file.cloudPath) isn't there")
@@ -493,7 +495,9 @@ extension Library {
             }
             throw CloudOriginalError.unavailable
         }
-        let isRight = try FileHash.sha256(of: temp, uncached: true) == file.sha256
+        let sha = try FileHash.sha256(of: temp, uncached: true)
+        // Without a recorded SHA-256 (a phone's photo moved into a cloud album), as a connected folder's: by its size.
+        let isRight = file.sha256.isEmpty ? FileHash.stamp(temp)?.size == file.size : sha == file.sha256
         try await makeOnlineOnlyAgain(original, wasOnlineOnly: wasOnlineOnly, provider: provider)
         guard isRight else {
             cloudActivity.error(.download, "Didn't keep \(file.path): the downloaded file isn't the original")
@@ -507,6 +511,7 @@ extension Library {
         try FileManager.default.setAttributes(
             [.creationDate: Date(timeIntervalSince1970: file.created)], ofItemAtPath: temp.path)
         guard utimensat(AT_FDCWD, temp.path, times, 0) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        return sha
     }
 
     /// Only a copy that was online-only before, or that Loupe made, and only once the cloud has it. If the cloud's app
@@ -536,7 +541,9 @@ extension Library {
                     // Deleted, or back in another way, while it was downloaded.
                     guard let entry = cloud.all().first(where: { entry in
                         entry.cloudFolder == wanted.cloudFolder
-                            && entry.files.contains { $0.cloudPath == wanted.file.cloudPath && $0.sha256 == wanted.file.sha256 }
+                            && entry.files.contains {
+                                $0.cloudPath == wanted.file.cloudPath && ($0.sha256 == wanted.file.sha256 || $0.sha256.isEmpty)
+                            }
                     }), let i = entry.files.firstIndex(where: { $0.cloudPath == wanted.file.cloudPath }) else { continue }
                     let file = entry.files[i]
                     let target = Self.url(file.path, in: location.rootURL)
@@ -544,7 +551,7 @@ extension Library {
                         at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                     folders.insert(entry.folder)
                     try Self.moveWithoutReplacing(temp, to: target)
-                    try recordDownload(of: file, at: target, cloudFolder: entry.cloudFolder, comparedSHA: file.sha256)
+                    try recordDownload(of: file, at: target, cloudFolder: entry.cloudFolder, comparedSHA: wanted.file.sha256)
                     var left = entry
                     left.files.remove(at: i)
                     if left.files.isEmpty {

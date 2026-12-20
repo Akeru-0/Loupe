@@ -187,11 +187,13 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         }
         let phones = try photos(library, ids)
         let connected = menu(phones), mixed = menu([mac, phones[0]]), own = menu([mac])
-        for title in ["Delete", "Duplicate", "Add to"] {
+        for title in ["Delete", "Duplicate"] {
             #expect(try !item(connected, title).isEnabled && !item(mixed, title).isEnabled, "\(title)")
             #expect(try item(connected, title).toolTip?.hasPrefix("These photos are in a connected folder") == true)
             #expect(try item(mixed, title).toolTip?.hasPrefix("Some of these photos are") == true)
         }
+        // Into an album they are downloaded, or moved into a cloud album (CloudAlbumsModelTests).
+        #expect(try item(connected, "Add to").isEnabled && item(mixed, "Add to").isEnabled)
         #expect(try item(own, "Delete").isEnabled && item(own, "Duplicate").isEnabled && item(own, "Show in Finder").isEnabled)
         #expect(try item(connected, "Show in Finder").isEnabled && item(mixed, "Show in Finder").isEnabled)
         #expect(connected.items.contains { $0.title == "Copy 2 Photos to Library" })
@@ -383,10 +385,9 @@ private final class FakeCloud: CloudProvider, CloudPreviewSource, @unchecked Sen
         for id in ids { _ = await model.repairPreview(of: id, onlyQuick: true) }
         #expect(await library.apply([.setRating(4), .setFavorite(true), .addTag("sea")], to: ids).isEmpty)
         model.duplicate(ids)
-        model.move(ids, toFolder: "Trips")
-        await model.copyToLibraryNow(ids)
-        let copies = try library.index.allPhotos().filter { $0.connectedFolder == nil && $0.folderPath.isEmpty }
-        #expect(copies.count == 2 && copies.allSatisfy { $0.rating == 4 && $0.isFavorite })
+        await model.moveNow(ids, toFolder: "Trips")  // downloaded into the album, and kept
+        let copies = try library.index.allPhotos().filter { $0.connectedFolder == nil && $0.folderPath == "Trips" && $0.stem != "IMG_1" }
+        #expect(copies.count == 2 && copies.allSatisfy { $0.rating == 4 && $0.isFavorite && $0.keepLocal })
         let shown = try library.index.sections(for: PhotoQuery(scope: .all)).flatMap(\.photoIDs)
         #expect(shown.count == 3 && Set(shown).isDisjoint(with: ids))  // once, as the library's
         await model.copyToLibraryNow(ids)

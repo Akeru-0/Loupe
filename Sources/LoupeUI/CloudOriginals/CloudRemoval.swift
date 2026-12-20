@@ -115,6 +115,13 @@ extension AppModel {
         if !keepOnlyInCloud.isEmpty { scheduleUpload() }
     }
 
+    /// Keep on This Mac for an album: its photos aren't chosen to leave any more.
+    func unchoose(_ ids: [Int64]) {
+        guard !keepOnlyInCloud.isDisjoint(with: ids) else { return }
+        keepOnlyInCloud.subtract(ids)
+        saveChosen()
+    }
+
     /// Of the chosen photos, those still to remove: there, not only in the cloud yet, and not kept for a reason waiting
     /// doesn't change (a favorite while favorites stay, marked Keep on This Mac, in Recently Deleted…).
     func stillChosen(_ ids: [Int64]) -> Set<Int64> {

@@ -186,20 +186,22 @@ extension AppModel {
         return connectedInUse.union(cloudDownloads.states.keys).union(open)
     }
 
-    /// Copy to Library: downloads what is missing, then copies. `keeping`: Keep on This Mac, into "Photos/iPhone".
+    /// Copy to Library: downloads what is missing, then copies. `keeping`: Keep on This Mac, into "Photos/iPhone", or into
+    /// `album`.
     func copyToLibrary(_ ids: [Int64], keeping: Bool = false) {
         Task { await copyToLibraryNow(ids, keeping: keeping) }
     }
 
-    func copyToLibraryNow(_ ids: [Int64], keeping: Bool = false) async {
+    func copyToLibraryNow(_ ids: [Int64], keeping: Bool = false, into album: String? = nil) async {
         guard let library, let ids = try? library.index.connected(among: ids).sorted(), !ids.isEmpty else { return }
         do {
             try await withOriginals(of: ids) {
-                let result = await library.copyToLibrary(ids, keeping: keeping)
+                let result = await library.copyToLibrary(ids, keeping: keeping, into: album)
                 var parts: [String] = []
                 if result.copied > 0 {
                     let folders = keeping ? Set(ids.compactMap { (try? library.index.photo(id: $0)).flatMap(connectedName) }) : []
-                    let place = folders.count == 1 ? "\(LibrarySettings.photosFolderName) ▸ \(folders.first!)" : "the library"
+                    let place = album.map(Self.folderTitle)
+                        ?? (folders.count == 1 ? "\(LibrarySettings.photosFolderName) ▸ \(folders.first!)" : "the library")
                     parts.append("\(keeping ? "Saved" : "Copied") \(Self.photos(result.copied)) \(keeping ? "in" : "to") \(place).")
                 }
                 if result.skipped > 0 { parts.append("\(Self.photos(result.skipped)) \(result.skipped == 1 ? "was" : "were") in it already.") }

@@ -83,6 +83,10 @@ private final class RandomRun: @unchecked Sendable {
     private func go(steps: Int) async throws {
         keeping = KeepRule.Choices(favorites: chance(50), edited: chance(50))
         e = try await RemovalEnv()
+        if chance(50) {  // a phone in the same cloud, and a cloud album its photos move into
+            try await e.connectPhone()
+            _ = try await e.library.createFolder(named: "Ice", inFolder: "", inCloud: true)
+        }
         for _ in 0..<3 { try add() }
         try await e.backUp()
         for _ in 0..<steps {
@@ -95,7 +99,7 @@ private final class RandomRun: @unchecked Sendable {
         await e.library.putAllBack()
         // The cloud may have lost a copy while the same file was in the library too, so what counts is what is here.
         for id in try e.index.cloudOnlyPhotos() { try? await e.library.downloadOriginals(of: id, provider: e.provider) }
-        let here = e.inLibrary().union(e.heldContents())
+        let here = e.inLibrary().union(e.heldContents()).union(e.phoneContents())
         #expect(originals.isSubset(of: here), "LOUPE_RANDOM_SEED=\(seed): not all came back after \(history.suffix(12))")
         await e.close()
     }
@@ -240,7 +244,7 @@ private final class RandomRun: @unchecked Sendable {
             return "edited version"
         case 16..<22:
             guard let id = try anyID() else { return "-" }
-            let folders = ["", "A", "B"].filter { $0.isEmpty || e.exists($0) }
+            let folders = ["", "A", "B", "Ice"].filter { $0.isEmpty || e.exists($0) }
             if chance(30) { return try await moveInFinder(id, to: pick(folders)!) }
             if try e.index.photo(id: id)?.cloudID != nil { totals.add("moved only in the cloud") }
             let folder = pick(folders)!
@@ -284,9 +288,11 @@ private final class RandomRun: @unchecked Sendable {
         case 48..<52:
             breakCloud()
             return "break the cloud"
-        case 52..<57:
+        case 52..<55:
             changeProvider()
             return "change the provider"
+        case 55..<57, 81..<84:
+            return try await phoneStep()
         case 57..<75:
             heal()
             if chance(80) { try await e.backUp() }
@@ -306,7 +312,7 @@ private final class RandomRun: @unchecked Sendable {
                 if report.problem != nil { self.totals.add("stopped") }
             }
             return "remove" + text
-        case 75..<84:  // time goes by, or jumps
+        case 75..<81:  // time goes by, or jumps
             switch Int.random(in: 0..<4, using: &random) {
             case 0: e.uptime.pass(days: 8)
             case 1: e.uptime.pass(days: Double.random(in: 0...7, using: &random))
@@ -363,6 +369,27 @@ private final class RandomRun: @unchecked Sendable {
         totals.add("crashed moving in the cloud")
         try await e.crash(to: snapshot, newIndex: chance(20)) { _ = check("crash moving in the cloud") }
         return " (crash at \(step))"
+    }
+
+    /// The phone uploads a photo, or one of its photos is moved into the cloud album, perhaps cut off by a crash.
+    private func phoneStep() async throws -> String {
+        guard let folder = e.phoneFolder else { return "-" }
+        if chance(40) {
+            names += 1
+            let data = content()
+            try await e.addToPhone("P\(names).jpg", bytes: data)
+            originals.insert(data)
+            return "phone uploads"
+        }
+        await e.library.scanConnectedFolder(folder.id, provider: e.provider)
+        guard let id = pick(try photos().filter { $0.connectedFolder != nil })?.id else { return "-" }
+        if chance(20) { e.provider.sameCloud = false }
+        defer { e.provider.sameCloud = true }
+        let text = try await "move a phone photo" + cutOff {
+            _ = await self.e.library.moveConnected([id], toAlbum: "Ice", uploadFolder: self.e.cloud.root, provider: self.e.provider)
+        }
+        totals.add("phone photos moved")
+        return text
     }
 
     /// The photo's files and its sidecar, as Finder moves them, then a scan. Only a photo that is all here.

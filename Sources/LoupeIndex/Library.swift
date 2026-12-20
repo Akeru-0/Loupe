@@ -33,6 +33,8 @@ public actor Library {
     nonisolated let holding: HoldingFolder
     /// The cloud's copies of originals that are being downloaded.
     nonisolated let downloading = CloudCopiesInUse()
+    /// Phone photos being moved into cloud albums (see CloudAlbums.swift).
+    nonisolated let phoneMoves: PhoneMoves
     /// Downloads, removals, put-backs and moves in the cloud, for Cloud Activity.
     public nonisolated let cloudActivity: CloudActivity
     /// Whether a scan of the whole library has succeeded since it was opened.
@@ -77,6 +79,7 @@ public actor Library {
         cloud = CloudRecords(index: index, root: location.rootURL)
         connected = ConnectedStore(index: index, root: location.rootURL)
         holding = HoldingFolder(root: location.rootURL)
+        phoneMoves = PhoneMoves(root: location.rootURL)
         scanner = LoupeIndex.Scanner(index: index, location: location, settings: settings, cloud: cloud)
         let root = location.rootURL.path
         try index.dbPool.write { db in
@@ -402,6 +405,16 @@ public actor Library {
         await serialized { await moveLocked(ids, toFolder: toFolder) }
     }
 
+    /// `move`, also saying the keys the moved photos have now.
+    public func moveReturningKeys(_ ids: [Int64], toFolder: String) async -> (errors: [Int64: any Error], keys: [String]) {
+        await serialized {
+            let (errors, moved) = await moveReportingLocked(ids, toFolder: toFolder)
+            let folder = (try? LoupeIndex.Scanner.resolveOnDisk(toFolder.split(separator: "/").map(String.init), under: location.rootURL))?
+                .map { $0.0.joined(separator: "/").precomposedStringWithCanonicalMapping } ?? toFolder
+            return (errors, moved.values.map { folder.isEmpty ? $0.stem : folder + "/" + $0.stem })
+        }
+    }
+
     private func moveLocked(_ ids: [Int64], toFolder: String) async -> [Int64: any Error] {
         await moveReportingLocked(ids, toFolder: toFolder).errors
     }
@@ -631,7 +644,7 @@ public actor Library {
     func setTrashItem(_ trashItem: @escaping FileOperations.TrashItem) { self.trashItem = trashItem }
 
     /// Delete Album: the album's own photos move to the root (Unsorted) with all their files, then the folder is
-    /// removed if nothing is left in it but `.DS_Store`. Subfolders (or other files) keep the folder in place.
+    /// removed if nothing is left in it but `.DS_Store` and the mark of a cloud album. Subfolders (or other files) keep the folder in place.
     /// Nothing is ever trashed, and the root, missing or ignored folders are left alone.
     public func deleteAlbum(_ path: String) async -> [Int64: any Error] {
         await serialized { await deleteAlbumLocked(path) }
@@ -671,7 +684,7 @@ public actor Library {
     private func removeFolderIfEmpty(_ url: URL, path: String) {
         let fm = FileManager.default
         guard let names = try? fm.contentsOfDirectory(atPath: url.path) else { return }
-        guard names.allSatisfy({ $0 == ".DS_Store" }) else {
+        guard names.allSatisfy({ $0 == ".DS_Store" || $0 == Self.cloudAlbumMarker }) else {
             log("Kept the folder \(path): it still holds subfolders or other files")
             return
         }
@@ -681,9 +694,14 @@ public actor Library {
     }
 
     /// Creates `name` inside `inFolder` and returns its root-relative path. Refuses existing names (case-insensitive).
-    public func createFolder(named name: String, inFolder: String) async throws -> String {
+    /// `inCloud`: a cloud album (`setCloudAlbum`).
+    public func createFolder(named name: String, inFolder: String, inCloud: Bool = false) async throws -> String {
         let result: Result<String, any Error> = await serialized {
-            do { return .success(try createFolderLocked(name, inFolder: inFolder)) } catch { return .failure(error) }
+            do {
+                let path = try createFolderLocked(name, inFolder: inFolder)
+                if inCloud { try setCloudAlbum(path, true) }
+                return .success(path)
+            } catch { return .failure(error) }
         }
         return try result.get()
     }

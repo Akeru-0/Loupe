@@ -349,8 +349,8 @@ extension Library {
 
     /// Copies photos from connected folders into the top of the library, with their rating, tags and the rest. Their
     /// originals must be here (`downloadOriginals`). Nothing is replaced: a photo whose name is taken gets a number.
-    /// `keeping`: for Keep on This Mac, into `keptFolder`, and marked so.
-    public nonisolated func copyToLibrary(_ ids: [Int64], keeping: Bool = false) async -> ConnectedCopies {
+    /// `keeping`: for Keep on This Mac, into `keptFolder` (or `album`), and marked so.
+    public nonisolated func copyToLibrary(_ ids: [Int64], keeping: Bool = false, into album: String? = nil) async -> ConnectedCopies {
         var result = ConnectedCopies()
         for id in ids {
             do {
@@ -364,7 +364,7 @@ extension Library {
                 let copies = try Self.stageCopies(of: versions, root: location.rootURL)
                 defer { for copy in copies { try? FileManager.default.removeItem(at: copy.temp) } }
                 try await addingFiles {
-                    let folder = keeping ? await self.keptFolder(of: connectedID) : ""
+                    let folder = if let album { album } else { keeping ? await self.keptFolder(of: connectedID) : "" }
                     try await self.placeCopies(copies, of: photo, in: folder, keeping: keeping)
                     return ((), [folder])
                 }

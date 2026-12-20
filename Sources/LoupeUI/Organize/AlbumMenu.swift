@@ -1,14 +1,17 @@
 import AppKit
+import LoupeCore
 import LoupeIndex
 
 /// The grid's organising menu items: "Add to Album ▸" (the album tree, then New Album…) and "Remove from Album"
-/// (to the top of the library, in no album). A photo is in exactly one album, so both move the files.
+/// (to the top of the library, in no album). A photo is in exactly one album, so both move the files; phone photos go
+/// into an album as `AppModel.moveNow` has them go, and an album they can't go into is greyed out with the reason.
 @MainActor enum AlbumMenu {
     static func items(for ids: [Int64], model: AppModel) -> [NSMenuItem] {
         let tree = model.sidebar.first { $0.id == "albums" }?.items ?? []
         let addMenu = NSMenu(title: "Add to Album")
         addMenu.autoenablesItems = false
-        for item in tree { addMenu.addItem(menuItem(item, ids: ids, model: model)) }
+        let photos = ids.compactMap { try? model.library?.index.photo(id: $0) }
+        for item in tree { addMenu.addItem(menuItem(item, ids: ids, photos: photos, model: model)) }
         if !tree.isEmpty { addMenu.addItem(.separator()) }
         addMenu.addItem(ClosureMenuItem("New Album…") {
             Task {
@@ -24,9 +27,13 @@ import LoupeIndex
 
     /// An album is clickable; one with subfolders opens a submenu that starts with the album itself.
     /// A group only opens a submenu.
-    private static func menuItem(_ item: SidebarItem, ids: [Int64], model: AppModel) -> NSMenuItem {
+    private static func menuItem(_ item: SidebarItem, ids: [Int64], photos: [PhotoRecord], model: AppModel) -> NSMenuItem {
         let add: NSMenuItem? = item.isAlbum ? item.albumFolder.map { folder in
-            ClosureMenuItem(item.title) { model.move(ids, toFolder: folder) }
+            let add = ClosureMenuItem(item.title) { model.move(ids, toFolder: folder) }
+            if let refusal = model.albumRefusal(photos, into: folder, isInCloud: item.isInCloud) {
+                (add.isEnabled, add.toolTip) = (false, refusal)
+            }
+            return add
         } : nil
         if item.children.isEmpty, let add { return add }
 
@@ -36,7 +43,7 @@ import LoupeIndex
             submenu.addItem(add)
             submenu.addItem(.separator())
         }
-        for child in item.children { submenu.addItem(menuItem(child, ids: ids, model: model)) }
+        for child in item.children { submenu.addItem(menuItem(child, ids: ids, photos: photos, model: model)) }
         let parent = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
         parent.submenu = submenu
         return parent

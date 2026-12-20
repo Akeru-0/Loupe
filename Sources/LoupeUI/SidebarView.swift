@@ -100,6 +100,9 @@ private struct SidebarRow: View {
                 .lineLimit(1)
                 .help(item.title)
             Spacer(minLength: 0)
+            if item.isInCloud {
+                Image(systemName: "icloud").foregroundStyle(.secondary).help("Its originals are kept only in the cloud.")
+            }
             if item.scope == .hidden || item.scope == .recentlyDeleted { padlock }
             if model.isDevice(item) {
                 Button { model.eject(item) } label: { Image(systemName: "eject") }

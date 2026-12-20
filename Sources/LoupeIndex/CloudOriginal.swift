@@ -12,6 +12,7 @@ public struct CloudOriginal: Codable, Equatable, Sendable, Identifiable {
         /// Seconds since 1970, as the file had them.
         public var modified: Double
         public var created: Double
+        /// Empty if it isn't known: a phone's photo moved into a cloud album without being downloaded.
         public var sha256: String
         /// Where it is in the upload folder, and what that copy looks like there.
         public var cloudPath: String
@@ -81,7 +82,8 @@ public struct CloudOriginal: Codable, Equatable, Sendable, Identifiable {
         return UUID(uuidString: id) != nil && cloudFolder.hasPrefix("/") && isSafe(preview) && !preview.contains("/")
             && !files.isEmpty
             && files.allSatisfy {
-                isSafe($0.path) && isSafe($0.cloudPath) && $0.movedFrom.map(isSafe) ?? true && $0.size >= 0 && $0.sha256.count == 64
+                isSafe($0.path) && isSafe($0.cloudPath) && $0.movedFrom.map(isSafe) ?? true && $0.size >= 0
+                    && ($0.sha256.count == 64 || $0.sha256.isEmpty)
             }
             && Set(files.map { ($0.path as NSString).deletingLastPathComponent }).count == 1
     }

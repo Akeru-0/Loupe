@@ -65,7 +65,9 @@ extension LibraryIndex {
                 let components = path + [url.lastPathComponent]
                 let key = components.joined(separator: "/").precomposedStringWithCanonicalMapping
                 let hasSubfolders = walk(url, path: components)
-                folders.append(FolderInfo(path: key, directMediaCount: counts[key] ?? 0, hasSubfolders: hasSubfolders))
+                let isInCloud = FileManager.default.fileExists(atPath: url.appendingPathComponent(Library.cloudAlbumMarker).path)
+                folders.append(FolderInfo(
+                    path: key, directMediaCount: counts[key] ?? 0, hasSubfolders: hasSubfolders, isInCloud: isInCloud))
             }
             return !subfolders.isEmpty
         }

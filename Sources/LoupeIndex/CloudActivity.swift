@@ -9,7 +9,7 @@ public struct CloudActivity: Sendable {
     }
 
     public enum Category: String, Sendable, CaseIterable, Codable {
-        case upload, confirm, download, remove, putBack, move, retry, network
+        case upload, confirm, download, remove, putBack, move, album, retry, network
 
         /// As the log shows it, in capitals.
         public var label: String {

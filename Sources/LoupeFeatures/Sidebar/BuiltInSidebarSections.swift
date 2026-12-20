@@ -124,7 +124,7 @@ struct AlbumsSidebarSection: SidebarSection {
         case .album:
             return SidebarItem(
                 id: "folder:\(node.path)", title: title, systemImage: "rectangle.stack", scope: .folder(node.path),
-                children: node.children.map(item), dropTarget: .folder(node.path))
+                children: node.children.map(item), dropTarget: .folder(node.path), isInCloud: node.isInCloud)
         case .group:
             return SidebarItem(
                 id: "folder:\(node.path)", title: title, systemImage: "folder", scope: .folderTree(node.path),

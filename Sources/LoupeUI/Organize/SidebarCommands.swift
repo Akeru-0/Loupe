@@ -19,16 +19,28 @@ extension SidebarItem {
 /// Albums are folders: New Album, Rename, Delete Album and moving photos into an album. Prompts run as sheets on
 /// the main window; the work runs in `Library` and errors are presented through the model.
 extension AppModel {
-    /// Asks for a name and creates the album inside `parent` (`""` is the root). Returns its path.
+    /// Asks for a name, and whether its originals are to be only in the cloud, and creates the album inside `parent`
+    /// (`""` is the root). Returns its path.
     @discardableResult
     func newAlbum(in parent: String, select: Bool) async -> String? {
-        guard let library,
+        let refusal = cloudAlbumRefusal(nil)
+        let checkbox = NSButton(checkboxWithTitle: "Only in the cloud", target: nil, action: nil)
+        checkbox.isEnabled = refusal == nil
+        checkbox.toolTip = refusal ?? "This Mac keeps previews only: the originals are kept only in \(cloudName)."
+        guard library != nil,
             let name = await Self.askName(
                 title: "New Album", message: "The album is a new folder in \(Self.folderTitle(parent)).",
-                button: "Create", initial: "")
+                button: "Create", initial: "", option: checkbox)
         else { return nil }
+        return await createAlbum(named: name, in: parent, inCloud: checkbox.state == .on && refusal == nil, select: select)
+    }
+
+    /// `inCloud`: a cloud album, whose originals are kept only in the cloud.
+    func createAlbum(named name: String, in parent: String, inCloud: Bool, select: Bool) async -> String? {
+        guard let library else { return nil }
         do {
-            let path = try await library.createFolder(named: name, inFolder: parent)
+            let path = try await library.createFolder(named: name, inFolder: parent, inCloud: inCloud)
+            if inCloud { refreshSidebar() }  // the mark, which the folder's watcher doesn't report
             if select { selectedItemID = "folder:" + path.precomposedStringWithCanonicalMapping }
             return path
         } catch {
@@ -69,16 +81,10 @@ extension AppModel {
         PhotoGridController.presentErrors(errors, "Couldn't take out of the album", names: names, model: self)
     }
 
-    /// Moves photos (all their files) into an album folder, `""` being the top of the library (no album), and presents per-photo errors.
+    /// Moves photos into an album folder, `""` being the top of the library (no album): see `moveNow`.
     func move(_ ids: [Int64], toFolder folder: String) {
-        guard let library, !ids.isEmpty else { return }
-        let index = library.index
-        Task {
-            let names = await Task.detached(priority: .userInitiated) { Self.stems(ids, index: index) }.value
-            let errors = await library.move(ids, toFolder: folder)
-            PhotoGridController.presentErrors(
-                errors, "Couldn't move to \(Self.folderTitle(folder))", names: names, model: self)
-        }
+        guard library != nil, !ids.isEmpty else { return }
+        Task { await moveNow(ids, toFolder: folder) }
     }
 
     /// Opens the tag editor for the viewer's photo, or else the selection.
@@ -99,7 +105,7 @@ extension AppModel {
         }.value
     }
 
-    nonisolated private static func stems(_ ids: [Int64], index: LibraryIndex) -> [Int64: String] {
+    nonisolated static func stems(_ ids: [Int64], index: LibraryIndex) -> [Int64: String] {
         var names: [Int64: String] = [:]
         for id in ids { if let photo = try? index.photo(id: id) { names[id] = photo.stem } }
         return names
@@ -113,15 +119,24 @@ extension AppModel {
         path.split(separator: "/").last.map(String.init) ?? path
     }
 
-    /// A name prompt as a sheet on the main window; nil if cancelled or empty.
-    static func askName(title: String, message: String, button: String, initial: String) async -> String? {
+    /// A name prompt as a sheet on the main window; nil if cancelled or empty. `option`: a checkbox under the name.
+    static func askName(title: String, message: String, button: String, initial: String, option: NSButton? = nil) async -> String? {
         guard let window = NSApp.keyWindow else { return nil }
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
         let field = NSTextField(string: initial)
         field.frame = NSRect(x: 0, y: 0, width: 260, height: 22)
-        alert.accessoryView = field
+        if let option {
+            let stack = NSStackView(views: [field, option])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.frame = NSRect(x: 0, y: 0, width: 260, height: 50)
+            field.widthAnchor.constraint(equalToConstant: 260).isActive = true
+            alert.accessoryView = stack
+        } else {
+            alert.accessoryView = field
+        }
         alert.window.initialFirstResponder = field
         alert.addButton(withTitle: button)
         alert.addButton(withTitle: "Cancel")
@@ -139,7 +154,7 @@ struct OrganizeError: LocalizedError {
 /// The sidebar's context menu for one item: Pin / Unpin; Hide from Sidebar on the items Settings ▸ Sidebar lists; Change Icon… on albums, groups and smart albums; Icon ▸ on
 /// connected folders; Nextcloud Link; Edit and
 /// Delete Smart Album… on smart albums; New Album… (inside it on groups and albums) and New Smart Album… on
-/// every item but devices; Rename… on albums and groups, Delete Album… on albums.
+/// every item but devices; Rename… on albums and groups, Delete Album…, Keep Only in Cloud and Keep on This Mac on albums.
 struct SidebarItemMenu: View {
     let item: SidebarItem
     let model: AppModel
@@ -186,6 +201,14 @@ struct SidebarItemMenu: View {
             if item.isAlbum {
                 Divider()
                 Button("Delete Album…") { Task { await model.deleteAlbum(item) } }
+                Divider()
+                let refusal = item.isInCloud ? nil : model.cloudAlbumRefusal(folder)
+                Toggle("Keep Only in Cloud", isOn: Binding(get: { item.isInCloud }, set: { isOn in
+                    if isOn { Task { await model.keepAlbumOnlyInCloud(folder) } }
+                }))
+                .disabled(item.isInCloud || refusal != nil)
+                .help(refusal ?? "")
+                Button("Keep on This Mac") { Task { await model.keepAlbumOnThisMac(folder) } }
             }
         }
     }
@@ -221,8 +244,8 @@ struct SidebarNewItems: View {
     }
 }
 
-/// Photos dragged from the grid onto an album are moved there. The ids are read from the drag
-/// pasteboard, one per item; anything else (Finder files) is refused.
+/// Photos dragged from the grid onto an album go there as Add to has them go (`AppModel.dropPhotos`). The ids are read
+/// from the drag pasteboard, one per item; anything else (Finder files) is refused.
 struct SidebarDropDelegate: DropDelegate {
     let folder: String
     let model: AppModel
@@ -236,10 +259,7 @@ struct SidebarDropDelegate: DropDelegate {
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
 
     func performDrop(info: DropInfo) -> Bool {
-        let ids = photoIDs()
-        guard !ids.isEmpty else { return false }
-        model.move(ids, toFolder: folder)
-        return true
+        model.dropPhotos(photoIDs(), onto: folder)
     }
 }
 

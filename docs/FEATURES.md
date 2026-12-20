@@ -113,6 +113,7 @@ How Loupe treats your files:
 
 **Albums**
 - Your smart albums first, then your folders.
+- A [cloud album](#cloud-albums) has a cloud mark at the end of its row.
 
 **Tags**
 - One item per tag used in your library.
@@ -289,8 +290,11 @@ Each tile shows the photo at its own shape, with small badges, white on dark par
 
 Albums are folders, so a photo is always in exactly one album, or in none.
 
-- **New Album…** (right-click in the sidebar) creates a folder. You can create albums inside albums.
-- **Add to ▸** (right-click a photo) or dragging onto an album **moves** the photo's files into that folder.
+- **New Album…** (right-click in the sidebar) creates a folder. You can create albums inside albums. **Only in the cloud**
+  makes it a [cloud album](#cloud-albums).
+- **Add to ▸** (right-click a photo) or dragging onto an album **moves** the photo's files into that folder. Photos from a
+  [connected folder](#connected-folders) are downloaded into it instead, and kept there; into a cloud album they are moved
+  in the cloud.
 - **Remove from Album** moves the photo to the top of the library.
 - **Create ▸ New Album with Selection…** makes an album and moves the selected photos into it.
 - **Rename…** renames the folder in Finder.
@@ -316,6 +320,30 @@ A smart album shows every photo that matches your conditions and updates by itse
 | Filename | contains / does not contain / is |
 
 Deleting a smart album never deletes photos.
+
+### Cloud albums
+
+A cloud album keeps its originals only in the cloud, in its folder in the [upload folder](#cloud-upload), such as
+`Iceland` there. This Mac keeps their previews, and the album works as any other.
+
+- **Make one:** **New Album…** or **Create ▸ New Album with Selection…** with **Only in the cloud**, or right-click an album
+  and choose **Keep Only in Cloud**. Both need [Free up space on this Mac](#free-up-space-on-this-mac), and are greyed out
+  without it; the tooltip says what to change. The album's folder in the cloud is made when its first original goes there.
+- **Keep Only in Cloud** on an album chooses its photos as Keep Only in Cloud on photos does: they leave once the backup has
+  them, by the same rules (Keep favorites / Keep edited photos, the 7-day holding folder), with the same notices. It is greyed
+  out when all its photos would stay anyway, and its tooltip says why.
+- **Keep on This Mac** on an album makes it an ordinary album again: every original of it is downloaded and marked Keep on
+  This Mac.
+- **Photos you add** in Loupe (Add to, dragging, New Album with Selection) move into its folder and leave once the cloud
+  has confirmed them. Photos you put in its folder in Finder stay until you choose Keep Only in Cloud for them.
+- **Phone photos** (from a [connected folder](#connected-folders)) are moved in the cloud from the phone's folder into the
+  album's folder: nothing is downloaded or uploaded, and no space is used twice. The photo leaves the phone's view and is
+  then your own photo, only in the cloud, with its rating and tags. This needs the phone's folder and the upload folder to
+  be in the same cloud; otherwise the album is greyed out in Add to, with the reason, and dropping says it. A photo your
+  library has already (Keep on This Mac, Copy to Library) isn't moved: move the library's one. If Loupe is stopped in the
+  middle, it finishes the record the next time it starts: each file is in the phone's folder or in the album, never lost.
+- **On this Mac** the album is a folder with a hidden mark, `.loupe-cloud-album`, and the sidecars of its photos. Rename and
+  Delete Album work as for any album, and its originals in the cloud follow.
 
 ### Hiding photos
 
@@ -686,6 +714,8 @@ Loupe can show a photo whose original is only in the upload folder. It removes o
 - **Settings ▸ Cloud** says how many photos could be kept only in the cloud, while Remove older photos automatically is on.
   Favorites and edited photos (unless you turn that off), marked ones, ones in Recently Deleted, ones taken or added in the last 30 days (you choose) and ones the cloud
   hasn't confirmed always stay. **Download All Originals** brings everything back.
+- **A phone photo moved into a [cloud album](#cloud-albums)** has no SHA-256 until it is downloaded once: its download is
+  checked by its size, as a connected folder's is.
 - **Moving such a photo** in Loupe, or renaming its folder, moves its original in the upload folder too. If that can't be
   done, it stays where it is, and Loupe still finds it there.
 - **Deleting such a photo permanently** leaves its original in the cloud.
@@ -739,8 +769,8 @@ Loupe can show the photos your phone uploads to a cloud folder, without storing 
 - **Connect one:** **Settings ▸ Cloud ▸ Connect Folder…**. Give it a name, such as iPhone. It gets its own item in the
   sidebar, under **Utilities**. **Show in Library** also puts its photos among your own, by the date they were taken. A folder that overlaps your
   library or another folder Loupe uses is refused.
-- **Loupe changes nothing in the folder.** Ratings, favorites, tags and rotation are kept in `.loupe/connected` in your
-  library, so don't delete that folder. **Remove** only disconnects the folder. Its settings and ratings come back when you
+- **Loupe changes nothing in the folder**, except that it moves photos out of it into a [cloud album](#cloud-albums) when you
+  ask. Ratings, favorites, tags and rotation are kept in `.loupe/connected` in your library, so don't delete that folder. **Remove** only disconnects the folder. Its settings and ratings come back when you
   connect it again.
 - **Its icon:** an iPhone, iPad, camera, Mac, folder or cloud, guessed from the folder's name (a folder named iPad gets the
   iPad, one named GoPro or Canon the camera, one named Phone the iPhone, anything else the folder). To choose another,
@@ -758,6 +788,8 @@ Loupe can show the photos your phone uploads to a cloud folder, without storing 
   the cloud mark says so. Only its ratings and tags are backed up. If the phone's file is deleted or changed, the next
   backup copies the photo. To undo this, delete it from the library; the phone's photo stays.
 - **Keep Only in Cloud** removes the copy Loupe downloaded for viewing at once; the file in the folder stays.
+- **Add to ▸ an album** (or dragging onto it) does the same as Keep on This Mac, into that album. Into a
+  [cloud album](#cloud-albums) the photo is moved in the cloud instead.
 - **Copy to Library** (right-click) adds photos to the top of your library with their rating, tags and favorite mark. The
   photo is then shown once. Moving, duplicating and deleting aren't available until then.
 - **Edits stay in the copy on this Mac.** Use **Copy to Library** to keep them. If an app saves its result as a new file,
@@ -775,13 +807,14 @@ A window that shows, line by line, what the cloud work is doing, as a terminal w
 Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at the bottom of the sidebar, or from the
 **Window** menu.
 
-- **Each line:** time, kind (UPLOAD, CONFIRM, DOWNLOAD, REMOVE, PUT BACK, MOVE, RETRY, NETWORK) and what happened, such
+- **Each line:** time, kind (UPLOAD, CONFIRM, DOWNLOAD, REMOVE, PUT BACK, MOVE, ALBUM, RETRY, NETWORK) and what happened, such
   as `14:35:02  UPLOAD    Copied Trip/IMG_1.jpg (2.4 MB)`. Errors are red, warnings orange, success green.
 - **What it shows:** each backup pass's start and end with counts; each file copied, found there already, confirmed by
   the cloud or made online-only; waits for the cloud, pauses and why; files that couldn't be uploaded; when the next try
   comes, Try Now and Upload Now, going offline and coming back; each original downloaded or not, moved to the holding
   folder, deleted after its 7 days or put back; each Free up space run, with why photos stayed, counted; copies moved in
-  the cloud to follow the library. The first refusal to make a copy online-only in a pass is shown; the others are
+  the cloud to follow the library; phone photos moved into a cloud album, and moves that a stop cut off; an album made a
+  cloud album or kept on this Mac again. The first refusal to make a copy online-only in a pass is shown; the others are
   counted at its end.
 - **Paths** are relative to the library or the upload folder. Nothing in a file is ever shown.
 - **Follows the newest line** until you scroll up; **Jump to Latest** goes back. **Pause** holds the view still while

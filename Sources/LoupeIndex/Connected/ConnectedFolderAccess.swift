@@ -4,8 +4,8 @@ import LoupeCore
 import LoupeMedia
 
 /// The only code that touches files in a connected folder, and the only one that knows where they are. It lists them,
-/// asks for their pictures and copies them out. It writes, renames, moves and deletes nothing there. The one change it
-/// makes is to make a file online-only again that Loupe's own reading downloaded.
+/// asks for their pictures and copies them out. It writes and deletes nothing there. It makes a file online-only again
+/// that Loupe's own reading downloaded, and moves a file out into a cloud album when asked (`moveOut`).
 struct ConnectedFolderAccess: Sendable {
     let folder: ConnectedFolder
     var provider: any CloudProvider = SystemCloudProvider()
@@ -107,6 +107,22 @@ struct ConnectedFolderAccess: Sendable {
         try copied.get()
         guard isSame(file, as: expected), FileHash.stamp(destination)?.size == expected.size
         else { throw CloudOriginalError.unavailable }
+    }
+
+    /// Whether files can be moved out into `folder`: both are in the same cloud, so a move is a rename on the server.
+    func canMoveOut(to folder: URL) -> Bool {
+        self.folder.isCloud && provider.tracksUploads(folder) && provider.isSameCloud(self.folder.url, folder)
+    }
+
+    /// Moves a file out of the folder to `target`, in the same cloud (`canMoveOut`): only a rename, never a copy, never
+    /// over another file, and only if it is still the file that was listed. Its content isn't read.
+    func moveOut(_ path: String, expected: MediaFile, to target: URL) throws {
+        let file = url(path)
+        guard isSame(file, as: expected) else { throw CloudOriginalError.unavailable }
+        guard renamex_np(file.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EEXIST { throw CloudOriginalError.nameTaken(target.lastPathComponent) }
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static let activity = Activity()

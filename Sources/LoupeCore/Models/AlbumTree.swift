@@ -8,11 +8,14 @@ public struct FolderInfo: Hashable, Sendable {
     public var directMediaCount: Int
     /// Has at least one subfolder the library shows (not hidden, a package or excluded).
     public var hasSubfolders: Bool
+    /// A cloud album: its originals are kept only in the cloud.
+    public var isInCloud: Bool
 
-    public init(path: String, directMediaCount: Int, hasSubfolders: Bool) {
+    public init(path: String, directMediaCount: Int, hasSubfolders: Bool, isInCloud: Bool = false) {
         self.path = path
         self.directMediaCount = directMediaCount
         self.hasSubfolders = hasSubfolders
+        self.isInCloud = isInCloud
     }
 }
 
@@ -26,12 +29,15 @@ public struct AlbumNode: Hashable, Sendable {
     public var name: String
     public var kind: Kind
     public var children: [AlbumNode]
+    /// A cloud album (`FolderInfo.isInCloud`).
+    public var isInCloud: Bool
 
-    public init(path: String, name: String, kind: Kind, children: [AlbumNode]) {
+    public init(path: String, name: String, kind: Kind, children: [AlbumNode], isInCloud: Bool = false) {
         self.path = path
         self.name = name
         self.kind = kind
         self.children = children
+        self.isInCloud = isInCloud
     }
 }
 
@@ -51,7 +57,7 @@ public enum AlbumTree {
                     let isAlbum = folder.directMediaCount > 0 || !folder.hasSubfolders
                     return AlbumNode(
                         path: folder.path, name: name(of: folder.path), kind: isAlbum ? .album : .group,
-                        children: nodes(under: folder.path))
+                        children: nodes(under: folder.path), isInCloud: folder.isInCloud)
                 }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }

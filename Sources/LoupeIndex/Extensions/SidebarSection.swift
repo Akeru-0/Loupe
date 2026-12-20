@@ -17,10 +17,12 @@ public struct SidebarItem: Identifiable, Hashable, Sendable {
     public var dropTarget: DropTarget?
     /// A count shown at the row's trailing edge (nil: none).
     public var badge: Int?
+    /// A cloud album: the row has a cloud mark.
+    public var isInCloud: Bool
 
     public init(
         id: String, title: String, systemImage: String, scope: PhotoQuery.Scope, children: [SidebarItem] = [],
-        dropTarget: DropTarget? = nil, badge: Int? = nil
+        dropTarget: DropTarget? = nil, badge: Int? = nil, isInCloud: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -29,6 +31,7 @@ public struct SidebarItem: Identifiable, Hashable, Sendable {
         self.children = children
         self.dropTarget = dropTarget
         self.badge = badge
+        self.isInCloud = isInCloud
     }
 }
 

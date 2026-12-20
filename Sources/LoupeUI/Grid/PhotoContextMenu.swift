@@ -103,18 +103,18 @@ import LoupeIndex
         menu.addItem(.separator())
 
         menu.addItem(submenu("Create", [
-            changing(ClosureMenuItem("New Album with Selection…") {
+            ClosureMenuItem("New Album with Selection…") {
                 Task {
                     guard let path = await model.newAlbum(in: "", select: false) else { return }
                     model.move(ids, toFolder: path)
                 }
-            }),
+            },
             ClosureMenuItem("Slideshow") { model.startSlideshow() },
         ]))
         let albumItems = AlbumMenu.items(for: ids, model: model)  // "Add to Album ▸", "Remove from Album"
         if let add = albumItems.first {
             add.title = "Add to"
-            menu.addItem(changing(add))
+            menu.addItem(add)  // phone photos too: downloaded into an album, or moved into a cloud album
         }
         let shared = disabled("Add to Shared Album")
         shared.submenu = NSMenu()

@@ -11,7 +11,7 @@ final class RemovalCloud: CloudProvider, @unchecked Sendable {
     private var online: Set<String> = []
     private var _notUploaded: Set<String> = []
     private var _downloads: [String] = []
-    private var _tracks = true, _isOffline = false, _garbles = false
+    private var _tracks = true, _isOffline = false, _garbles = false, _sameCloud = true
     private var _free: Int64?
 
     /// Names of files it says aren't uploaded; "*": all.
@@ -22,6 +22,9 @@ final class RemovalCloud: CloudProvider, @unchecked Sendable {
     /// Delivers something else than it has.
     var garbles: Bool { get { lock.withLock { _garbles } } set { lock.withLock { _garbles = newValue } } }
     var free: Int64? { get { lock.withLock { _free } } set { lock.withLock { _free = newValue } } }
+    /// Whether a phone's folder and the upload folder are in the same cloud.
+    var sameCloud: Bool { get { lock.withLock { _sameCloud } } set { lock.withLock { _sameCloud = newValue } } }
+    func isSameCloud(_ a: URL, _ b: URL) -> Bool { sameCloud }
 
     func tracksUploads(_ folder: URL) -> Bool { tracks }
     func isUploaded(_ file: URL) -> Bool {
@@ -105,6 +108,9 @@ final class RemovalEnv {
     var onMove: @Sendable (CloudMoveStep) -> Void = { _ in }
     /// What the library and the backup said in Cloud Activity.
     let activity = CollectedActivity()
+    /// A phone's folder in the same cloud, once connected (`connectPhone`).
+    private(set) var phone: TestLibrary?
+    private(set) var phoneFolder: ConnectedFolder?
 
     init(registry: FeatureRegistry = FeatureRegistry()) async throws {
         (lib, cloud) = (try TestLibrary(), try TestLibrary())
@@ -237,7 +243,40 @@ extension RemovalEnv {
         }
     }
 
-    var places: [URL] { [lib.root, cloud.root, support] }
+    var places: [URL] { [lib.root, cloud.root, support] + (phone.map { [$0.root] } ?? []) }
+
+    /// Connects a phone's folder, whose files are online-only.
+    @discardableResult
+    func connectPhone() async throws -> ConnectedFolder {
+        let phone = try TestLibrary()
+        self.phone = phone
+        let folder = try await library.connect(phone.root, provider: provider)
+        phoneFolder = folder
+        return folder
+    }
+
+    /// A photo the phone uploads, then listed.
+    @discardableResult
+    func addToPhone(_ name: String, bytes: Data) async throws -> URL {
+        let phone = try #require(phone), folder = try #require(phoneFolder)
+        try phone.addFile(name, bytes: bytes)
+        try provider.evict(phone.url(name))
+        await library.scanConnectedFolder(folder.id, provider: provider)
+        return phone.url(name)
+    }
+
+    func keys() throws -> [String] { try index.allPhotos().map(\.key).sorted() }
+
+    /// The files in the upload folder, without folders.
+    func cloudFiles() -> [String] {
+        ((try? FileManager.default.subpathsOfDirectory(atPath: cloud.root.path)) ?? [])
+            .filter { HoldingFolder.isFile(cloud.url($0)) }.sorted()
+    }
+
+    /// The phone's photo with this stem.
+    func phoneID(_ stem: String) throws -> Int64 {
+        try #require(try index.allPhotos().first { $0.stem == stem && $0.connectedFolder != nil }?.id, "no phone photo \(stem)")
+    }
 
     /// The disk as it was at the crash, and Loupe opened again.
     func crash(to snapshot: Snapshot, newIndex: Bool = false, beforeRelaunch: () async throws -> Void = {}) async throws {
@@ -264,21 +303,28 @@ extension RemovalEnv {
         })
     }
 
-    /// In the cloud, with an entry in the manifest on the disk that leads to it and has its SHA-256.
+    /// In the cloud, with an entry in the manifest on the disk that leads to it and has its SHA-256, or in the list of phone
+    /// photos being moved (written before they are).
     func inCloud() -> Set<Data> {
-        guard let data = try? Data(contentsOf: manifest), let manifest = try? CloudManifest(data: data) else { return [] }
-        return Set(manifest.photos.flatMap { entry in
+        let listed = (try? Data(contentsOf: manifest)).flatMap { try? CloudManifest(data: $0) }?.photos ?? []
+        let moving = (try? PhoneMoves(root: lib.root).all())?.map(\.entry) ?? []
+        return Set((listed + moving).flatMap { entry in
             entry.files.compactMap { file in
                 let url = Library.MissingOriginal(cloudFolder: entry.cloudFolder, file: file).cloudURL
-                guard let sha = try? FileHash.sha256(of: url), sha == file.sha256 else { return nil }
+                // A phone's photo moved there has no SHA-256 yet.
+                guard let sha = try? FileHash.sha256(of: url), sha == file.sha256 || file.sha256.isEmpty && FileHash.stamp(url)?.size == file.size
+                else { return nil }
                 return try? Data(contentsOf: url)
             }
         })
     }
 
+    /// In the phone's folder, if one is connected.
+    func phoneContents() -> Set<Data> { Set(phone.map { Self.contents(of: $0.root) } ?? []) }
+
     /// The originals that are nowhere.
     func lost(_ originals: some Sequence<Data>) -> Int {
-        let found = inLibrary().union(heldContents())
+        let found = inLibrary().union(heldContents()).union(phoneContents())
         let missing = originals.filter { !found.contains($0) }
         return missing.isEmpty ? 0 : missing.filter { !inCloud().contains($0) }.count
     }
