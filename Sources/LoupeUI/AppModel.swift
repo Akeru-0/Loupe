@@ -148,6 +148,14 @@ public struct SidebarGroup: Identifiable, Sendable {
     @ObservationIgnored var uploadAwakeLimit: Duration = .seconds(2 * 60 * 60)
     /// When a file was last copied or confirmed, or the first try since began; nil once a pass has finished.
     @ObservationIgnored var uploadLastProgress: Date?
+    /// What a pass waits for and how often it sends a stuck copy again (tests shorten them).
+    @ObservationIgnored var uploadLimits = CloudUploadLimits()
+    /// The upload's notices (UploadNotices.swift), those the running pass has posted, and whether Loupe is in front.
+    @ObservationIgnored var uploadNotifier: any UploadNotifier = SystemUploadNotifier()
+    @ObservationIgnored var uploadNoticesPosted: Set<UploadNotice> = []
+    @ObservationIgnored var appIsActive: @MainActor () -> Bool = { NSApp?.isActive ?? false }
+    /// How often Cloud Activity was asked to open (RootView opens it).
+    var cloudActivityRequests = 0
     /// Cloud Activity (CloudActivityLog.swift): what the cloud work does, line by line, and where it is written.
     @ObservationIgnored public let cloudActivityLog: CloudActivityModel
     @ObservationIgnored let cloudActivityRecorder: CloudActivityRecorder

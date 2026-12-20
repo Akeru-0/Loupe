@@ -19,6 +19,10 @@ enum CloudUploadStatus: Equatable {
         case .running(let progress):
             guard progress.total > 0 else { return "Checking what to upload…" }
             let text = "Backing up… \(progress.done.formatted()) of \(progress.total.formatted()) files"
+            if progress.stuck > 0 {
+                return text + " · \(cloud) can't upload \(CloudActivity.count(progress.stuck, "file")); "
+                    + "Loupe is sending \(progress.stuck == 1 ? "it" : "them") again"
+            }
             if progress.isWaiting { return text + " · waiting for \(cloud) to confirm" }
             return speed > 0 ? text + " · limited to \(speed) MB/s" : text
         case .finished(let report, let at):
@@ -112,7 +116,8 @@ extension AppModel {
         }
         let uploader = CloudUploader(
             index: library.index, root: library.location.rootURL, destination: folder, provider: uploadProvider,
-            speed: uploadSpeedLimit, covering: Set(coveringFolders), activity: cloudActivity)
+            limits: uploadLimits, speed: uploadSpeedLimit, covering: Set(coveringFolders), activity: cloudActivity)
+        uploadNoticesPosted = []
         uploadRetry?.cancel()
         uploadRetry = nil
         uploadRetryWait = nil
@@ -132,6 +137,11 @@ extension AppModel {
                         guard let self, self.library === library, case .running = self.uploadStatus else { return }
                         self.uploadStatus = .running(progress)
                         if let date = progress.lastProgress { self.uploadLastProgress = date }
+                        if progress.stuck > 0, !self.appIsActive() {
+                            self.postUploadNotice(
+                                .stuck, "\(self.cloudName) can't upload \(CloudActivity.count(progress.stuck, "file")). "
+                                    + "Loupe is sending \(progress.stuck == 1 ? "it" : "them") again.", opens: .cloudActivity)
+                        }
                         if Date().timeIntervalSince(self.lastBadgeRefresh) > 30 { self.refreshCloudBadges() }
                     }
                 })
@@ -148,6 +158,11 @@ extension AppModel {
             case .success(let report):
                 uploadStatus = .finished(report, at: Date())
                 if let note = report.evictionNote { log(note) }
+                if report.givenUp > 0 {
+                    postUploadNotice(
+                        .givenUp, "\(cloudName) couldn't upload \(CloudActivity.count(report.givenUp, "file")), even sent "
+                            + "again. See Unable to Upload.", opens: .unableToUpload)
+                }
                 retries = report.paused != nil
                 staysAwake = report.paused == .noConfirmation  // low disk space doesn't fix itself
             case .failure(let error) where error is CancellationError: uploadStatus = .off
@@ -214,6 +229,12 @@ extension AppModel {
             guard isBack, uploadRetry != nil, waitsForTheCloud else { return }
             retryUpload(stayingAwake: true, after: uploadReconnectDelay)
         }
+    }
+
+    /// Retry Upload: a pass, in which files given up on after being sent again get their tries again.
+    func retryFailedUploads() {
+        try? library?.index.retryGivenUpUploads()
+        scheduleUpload()
     }
 
     /// Try Now and Upload Now: a pass at once, which Cloud Activity notes.

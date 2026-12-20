@@ -5,6 +5,8 @@ public protocol CloudProvider: Sendable {
     /// Whether the folder's own app reports uploads and can make files online-only. Not so for a NAS or plain folder.
     func tracksUploads(_ folder: URL) -> Bool
     func isUploaded(_ file: URL) -> Bool
+    /// Why the folder's app can't upload the file now, as it says; nil if it reports nothing.
+    func uploadError(_ file: URL) -> String?
     /// Makes the file online-only: its space is freed, and reading it downloads it again.
     func evict(_ file: URL) throws
     /// Free bytes on the folder's volume; nil if the volume doesn't say.
@@ -23,6 +25,8 @@ public protocol CloudProvider: Sendable {
 
 extension CloudProvider {
     public func isOnlineOnly(_ file: URL) -> Bool { false }
+
+    public func uploadError(_ file: URL) -> String? { nil }
 
     public func isSameCloud(_ a: URL, _ b: URL) -> Bool {
         guard let domain = Self.cloudDomain(of: a), domain == Self.cloudDomain(of: b) else { return false }
@@ -62,6 +66,13 @@ public struct SystemCloudProvider: CloudProvider {
     /// An upload error doesn't count either way: iCloud reports one for a moment after every copy.
     public func isUploaded(_ file: URL) -> Bool {
         values(file, .ubiquitousItemIsUploadedKey)?.ubiquitousItemIsUploaded == true
+    }
+
+    /// The error's text with its domain and code: "… (NSFileProviderErrorDomain -2005)".
+    public func uploadError(_ file: URL) -> String? {
+        guard let error = values(file, .ubiquitousItemUploadingErrorKey)?.ubiquitousItemUploadingError else { return nil }
+        let nsError = error as NSError
+        return "\(nsError.localizedDescription) (\(nsError.domain) \(nsError.code))"
     }
 
     public func evict(_ file: URL) throws { try FileManager.default.evictUbiquitousItem(at: file) }

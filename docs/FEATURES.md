@@ -678,6 +678,18 @@ you turn on [Free up space](#free-up-space-on-this-mac).
 - **Pauses** when less than 10 GB would stay free, or when nothing is confirmed for 10 minutes (longer for large
   videos), for example because the sync app is closed. **Settings ▸ Cloud** and the bottom of the sidebar say why. Loupe tries again after
   15 minutes, also when the folder isn't available, and continues where it stopped. **Upload Now** does so at once.
+- **Files the cloud can't upload:** sometimes a sync app gives up on a single file and never tries it again, while
+  others go through. When the cloud reports an upload error for a copy for 10 minutes without a break, or doesn't
+  confirm it for far longer than its size needs (three times 10 minutes plus what it needs at 250 KB/s) while it
+  confirms other files, Loupe sends it again: it removes its own copy and copies the photo again under the same name,
+  which the cloud takes as a new file. Only Loupe's own copy, unconfirmed and as Loupe left it, of a photo that hasn't
+  changed; never a confirmed copy or anyone else's file. Only once the cloud has confirmed something since the copy was
+  made: when it is offline or closed, the upload pauses as before. Each file is sent again up to 3 times, also across
+  restarts. The bottom of the sidebar then says "Nextcloud can't upload 3 files · sending again". After the last try the
+  file is listed under **Unable to Upload** with the cloud's reason, and the backup no longer waits for it; **Retry
+  Upload** gives it its 3 tries again.
+- **Notifications:** when files are given up on (click it for Unable to Upload), and once a pass when files first get
+  stuck while Loupe is in the background (click it for Cloud Activity). macOS asks for permission the first time.
 - **Waiting for the next try:** the bottom of the sidebar and **Settings ▸ Cloud** say when it comes, such as
   "Nextcloud isn't confirming · trying again at 14:35", next to a ring that fills up as the time passes. Click the ring,
   or **Try Now** in Settings, to try at once. When the Mac has no network connection, they say **Offline** instead
@@ -810,7 +822,8 @@ Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at 
 - **Each line:** time, kind (UPLOAD, CONFIRM, DOWNLOAD, REMOVE, PUT BACK, MOVE, ALBUM, RETRY, NETWORK) and what happened, such
   as `14:35:02  UPLOAD    Copied Trip/IMG_1.jpg (2.4 MB)`. Errors are red, warnings orange, success green.
 - **What it shows:** each backup pass's start and end with counts; each file copied, found there already, confirmed by
-  the cloud or made online-only; waits for the cloud, pauses and why; files that couldn't be uploaded; when the next try
+  the cloud or made online-only; waits for the cloud, pauses and why; files that couldn't be uploaded; copies the cloud can't upload, with its reason,
+  each time one is sent again, and when Loupe gives up on one; when the next try
   comes, Try Now and Upload Now, going offline and coming back; each original downloaded or not, moved to the holding
   folder, deleted after its 7 days or put back; each Free up space run, with why photos stayed, counted; copies moved in
   the cloud to follow the library; phone photos moved into a cloud album, and moves that a stop cut off; an album made a

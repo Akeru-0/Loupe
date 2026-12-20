@@ -29,6 +29,18 @@ private final class FakeCloud: CloudProvider, @unchecked Sendable {
     var onAsk: (@Sendable () -> Void)?
     /// Called when the uploader asks for the free space, which is right before it copies a file.
     var onCopy: (@Sendable () -> Void)?
+    private var errors: [String: String] = [:]
+    private var neverConfirmed = Set<String>()
+    /// Upload errors by name, as a sync app that gave up on a file reports them.
+    var uploadErrors: [String: String] {
+        get { lock.withLock { errors } }
+        set { lock.withLock { errors = newValue } }
+    }
+    /// Names that are never confirmed, whatever `confirmsAfter` says.
+    var unconfirmed: Set<String> {
+        get { lock.withLock { neverConfirmed } }
+        set { lock.withLock { neverConfirmed = newValue } }
+    }
 
     init(folder: URL) { self.folder = folder }
 
@@ -43,11 +55,14 @@ private final class FakeCloud: CloudProvider, @unchecked Sendable {
         return lock.withLock {
             measure()
             asked[file.path, default: 0] += 1
+            if neverConfirmed.contains(file.lastPathComponent) { return false }
             guard let confirmsAfter, asked[file.path]! > confirmsAfter else { return uploaded.contains(file.path) }
             uploaded.insert(file.path)
             return true
         }
     }
+
+    func uploadError(_ file: URL) -> String? { lock.withLock { errors[file.lastPathComponent] } }
 
     func evict(_ file: URL) throws {
         try lock.withLock {
@@ -1050,6 +1065,223 @@ private final class FakeTime: @unchecked Sendable {
         let again = Seen()
         _ = try await e.uploader().run { again.add($0) }  // nothing to do is no progress
         #expect(again.all.last?.done == 3 && again.all.allSatisfy { $0.lastProgress == nil })
+    }
+
+    // MARK: - Stuck copies
+
+    /// On fake time a poll takes a second, and a copy with an error is stuck after ten.
+    private static var stuckLimits: CloudUploadLimits {
+        var limits = Env.limits
+        limits.pollInterval = .seconds(1)
+        limits.stuckAfter = .seconds(10)
+        limits.stallTimeout = .seconds(30)
+        return limits
+    }
+
+    private static let syncError = "The file couldn't be synchronized. (NSFileProviderErrorDomain -2005)"
+
+    /// Cloud Activity's lines; `onLine` sees each as it comes, on the pass's thread.
+    private final class Lines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [CloudActivity.Event] = []
+        var onLine: (@Sendable (CloudActivity.Event) -> Void)?
+
+        var activity: CloudActivity {
+            CloudActivity { event in
+                self.lock.withLock { self.events.append(event) }
+                self.onLine?(event)
+            }
+        }
+
+        func count(_ level: CloudActivity.Level, _ category: CloudActivity.Category, _ prefix: String) -> Int {
+            lock.withLock { events.count { $0.level == level && $0.category == category && $0.message.hasPrefix(prefix) } }
+        }
+    }
+
+    private func stuckUploader(
+        _ e: Env, _ limits: CloudUploadLimits = stuckLimits, clock: FakeTime = FakeTime(), lines: Lines = Lines(),
+        speed: CloudUploadSpeed = CloudUploadSpeed(bytesPerSecond: nil)
+    ) -> CloudUploader {
+        CloudUploader(
+            index: e.library.index, root: e.lib.root, destination: e.cloud, provider: e.provider, limits: limits,
+            speed: speed, time: clock.time, activity: lines.activity)
+    }
+
+    /// Photos with their own content, "photo 1"…
+    private func photos(_ count: Int) async throws -> Env {
+        let e = try Env()
+        for i in 1...count { try e.lib.addFile("IMG_\(i).jpg", bytes: Data("photo \(i)".utf8)) }
+        _ = await e.library.initialSync()
+        return e
+    }
+
+    private func resends(_ e: Env, _ path: String) async throws -> Int? {
+        try await e.library.index.dbPool.read {
+            try Int.fetchOne($0, sql: "SELECT resends FROM upload_state WHERE path = ?", arguments: [path])
+        }
+    }
+
+    private func failureMessage(_ e: Env, _ path: String) async throws -> String? {
+        try await e.library.index.dbPool.read {
+            try String.fetchOne($0, sql: "SELECT message FROM upload_failure WHERE path = ?", arguments: [path])
+        }
+    }
+
+    @Test func aLastingUploadErrorSendsTheCopyAgain() async throws {
+        let e = try await photos(2)
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg"]
+        let provider = e.provider, lines = Lines(), seen = Seen()
+        lines.onLine = { event in
+            guard event.message.hasPrefix("Sending IMG_1.jpg again") else { return }
+            provider.uploadErrors = [:]  // a new file to the cloud, which it takes
+            provider.unconfirmed = []
+        }
+        let report = try await stuckUploader(e, lines: lines).run { seen.add($0) }
+        #expect(report.paused == nil && report.failed == 0 && report.givenUp == 0)
+        #expect(lines.count(.warning, .confirm, "IMG_1.jpg is stuck: \(Self.syncError)") == 1)
+        #expect(lines.count(.info, .upload, "Sending IMG_1.jpg again (1 of 3)") == 1)
+        #expect(e.provider.evicted == ["IMG_1.jpg", "IMG_2.jpg"])
+        #expect(e.cloudFiles() == ["IMG_1.jpg", "IMG_2.jpg"])  // the same name, and no temp file
+        #expect(e.cloudText("IMG_1.jpg") == "photo 1")
+        #expect(try await resends(e, "IMG_1.jpg") == 1)
+        #expect(seen.all.contains { $0.stuck == 1 } && seen.all.last?.stuck == 0)
+    }
+
+    @Test func aMomentaryErrorChangesNothing() async throws {
+        let e = try await photos(2)
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg"]
+        let provider = e.provider, clock = FakeTime(), lines = Lines()
+        clock.onSleep = {
+            if clock.seconds >= 5 { provider.uploadErrors = [:] }  // as iCloud right after a copy, if a little longer
+            if clock.seconds >= 20 { provider.unconfirmed = [] }
+        }
+        let report = try await stuckUploader(e, clock: clock, lines: lines).run()
+        #expect(report.paused == nil && report.failed == 0)
+        #expect(lines.count(.warning, .confirm, "IMG_1.jpg is stuck") == 0 && lines.count(.info, .upload, "Sending") == 0)
+        #expect(try await resends(e, "IMG_1.jpg") == 0)
+        #expect(e.provider.evicted == ["IMG_1.jpg", "IMG_2.jpg"])
+    }
+
+    @Test func afterTheLastTryTheFileIsListedAndThePassEnds() async throws {
+        let e = try await photos(2)
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg"]
+        var limits = Self.stuckLimits
+        limits.maxResends = 2
+        let lines = Lines()
+        let report = try await stuckUploader(e, limits, lines: lines).run()
+        #expect(report.paused == nil && report.failed == 1 && report.givenUp == 1)
+        #expect(lines.count(.info, .upload, "Sending IMG_1.jpg again") == 2)
+        #expect(lines.count(.error, .upload, "Couldn't upload IMG_1.jpg") == 1)
+        #expect(try await failureMessage(e, "IMG_1.jpg")?.contains(Self.syncError) == true)
+        let failing = try e.library.index.sections(for: PhotoQuery(scope: .unableToUpload)).flatMap(\.photoIDs)
+        #expect(try failing.compactMap { try e.library.index.photo(id: $0)?.key } == ["IMG_1"])
+        #expect(e.cloudText("IMG_1.jpg") == "photo 1")  // Loupe's copy stays
+        #expect(e.provider.evicted == ["IMG_2.jpg"])
+
+        // The next pass doesn't wait for it, and it stays listed.
+        let clock = FakeTime(), later = Lines()
+        let again = try await stuckUploader(e, limits, clock: clock, lines: later).run()
+        #expect(again.paused == nil && again.failed == 1 && again.givenUp == 0 && clock.seconds < 10)
+        #expect(later.count(.info, .upload, "Sending") == 0)
+        #expect(try e.library.index.uploadFailurePhotoCount() == 1)
+
+        // Retry Upload gives it its tries again.
+        try e.library.index.retryGivenUpUploads()
+        e.provider.uploadErrors = [:]
+        e.provider.unconfirmed = []
+        let last = try await stuckUploader(e, limits).run()
+        #expect(last.failed == 0 && last.paused == nil)
+        #expect(try e.library.index.uploadFailurePhotoCount() == 0)
+        #expect(e.provider.evicted == ["IMG_1.jpg", "IMG_2.jpg"])
+    }
+
+    @Test func onlyLoupesOwnUnconfirmedCopyIsSentAgain() async throws {
+        let e = try await photos(3)
+        try e.addCloudFile("IMG_3.jpg", "photo 3")  // there already: not Loupe's
+        // All three report errors; IMG_2 is confirmed all the same.
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError, "IMG_2.jpg": Self.syncError, "IMG_3.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg", "IMG_3.jpg"]
+        let clock = FakeTime(), lines = Lines(), cloud = e.cloud
+        clock.onSleep = {  // someone changes Loupe's copy while it waits
+            if clock.seconds >= 3 { try? Data("someone else's".utf8).write(to: cloud.appendingPathComponent("IMG_1.jpg")) }
+        }
+        let report = try await stuckUploader(e, clock: clock, lines: lines).run()
+        #expect(report.paused == nil && report.failed == 0)
+        #expect(lines.count(.info, .upload, "Sending") == 0 && lines.count(.warning, .confirm, "IMG_1.jpg is stuck") == 0)
+        #expect(e.cloudText("IMG_1.jpg") == "someone else's" && e.cloudText("IMG_3.jpg") == "photo 3")
+        #expect(e.provider.evicted == ["IMG_2.jpg"])
+    }
+
+    @Test func triesAreCountedAcrossARelaunch() async throws {
+        let e = try await photos(2)
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg"]
+        var limits = Self.stuckLimits
+        limits.maxResends = 2
+        let first = Lines(), copies = Counter()
+        first.onLine = { event in  // quit right after the first try
+            if event.message.hasPrefix("Copied IMG_1.jpg"), copies.next() == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+        }
+        let uploader = stuckUploader(e, limits, lines: first)
+        await #expect(throws: CancellationError.self) { try await Task { try await uploader.run() }.value }
+        #expect(first.count(.info, .upload, "Sending IMG_1.jpg again (1 of 2)") == 1)
+        #expect(try await resends(e, "IMG_1.jpg") == 1)
+
+        // Another uploader on the same index is what a relaunch has.
+        let second = Lines()
+        let report = try await stuckUploader(e, limits, lines: second).run()
+        #expect(second.count(.info, .upload, "Sending IMG_1.jpg again (2 of 2)") == 1)
+        #expect(second.count(.info, .upload, "Sending") == 1)
+        #expect(report.givenUp == 1 && report.paused == nil)
+        #expect(try await resends(e, "IMG_1.jpg") == 2)
+    }
+
+    /// A crash after the stuck copy was removed and before it was copied again: the next pass finds it gone.
+    @Test func aCrashBetweenRemovingAndCopyingLosesNothing() async throws {
+        let e = try await photos(2)
+        e.provider.uploadErrors = ["IMG_1.jpg": Self.syncError]
+        e.provider.unconfirmed = ["IMG_1.jpg"]
+        let first = Lines(), index = e.library.index, copy = e.cloud.appendingPathComponent("IMG_1.jpg")
+        let before = Times()  // the try as written down, and whether the copy is still there, right before the removal
+        first.onLine = { event in
+            guard event.message.hasPrefix("Sending IMG_1.jpg again") else { return }
+            let count = try? index.dbPool.read { try Int.fetchOne($0, sql: "SELECT resends FROM upload_state WHERE path = 'IMG_1.jpg'") }
+            before.add(Double(count ?? -1))
+            before.add(FileManager.default.fileExists(atPath: copy.path) ? 1 : 0)
+            withUnsafeCurrentTask { $0?.cancel() }
+        }
+        let uploader = stuckUploader(e, lines: first)
+        _ = try? await Task { try await uploader.run() }.value
+        #expect(before.all == [1, 1])
+        try? FileManager.default.removeItem(at: copy)  // as a crash right after the removal leaves it
+
+        e.provider.uploadErrors = [:]
+        e.provider.unconfirmed = []
+        let second = Lines()
+        let report = try await stuckUploader(e, lines: second).run()
+        #expect(second.count(.warning, .confirm, "IMG_1.jpg was removed before the cloud confirmed it") == 1)
+        #expect(report.uploaded == 1 && report.failed == 0 && report.paused == nil)
+        #expect(e.cloudText("IMG_1.jpg") == "photo 1")
+        #expect(try String(contentsOf: e.lib.url("IMG_1.jpg"), encoding: .utf8) == "photo 1")
+        #expect(e.provider.evicted == ["IMG_1.jpg", "IMG_2.jpg"])
+    }
+
+    @Test func aCopyNeverConfirmedWhileOthersAreIsSentAgain() async throws {
+        let e = try Env()
+        for i in 1...45 { try e.lib.addFile("IMG_\(i).jpg", bytes: Data(repeating: UInt8(i), count: 100)) }
+        _ = await e.library.initialSync()
+        e.provider.unconfirmed = ["IMG_1.jpg"]  // and no error
+        let provider = e.provider, lines = Lines()
+        lines.onLine = { event in if event.message.hasPrefix("Sending IMG_1.jpg again") { provider.unconfirmed = [] } }
+        // A copy a second, each confirmed: IMG_1 has waited 30 seconds, three times `stuckAfter`, by the 31st.
+        let report = try await stuckUploader(e, lines: lines, speed: CloudUploadSpeed(bytesPerSecond: 100)).run()
+        #expect(report.paused == nil && report.failed == 0)
+        #expect(lines.count(.warning, .confirm, "IMG_1.jpg is stuck: the cloud hasn't confirmed it") == 1)
+        #expect(lines.count(.info, .upload, "Sending IMG_1.jpg again") == 1)
+        #expect(e.provider.evicted.count == 45)
     }
 
     private final class Seen: @unchecked Sendable {

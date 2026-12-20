@@ -13,6 +13,8 @@ public struct CloudUploadReport: Sendable, Equatable {
     public var firstFailure: String?
     /// Why the pass stopped early; the next one continues where it stopped.
     public var paused: CloudUploadPause?
+    /// Files the cloud couldn't upload even when sent again (`CloudUploadLimits.maxResends`); counted in `failed` too.
+    public var givenUp = 0
     /// The first refusal to make a copy online-only: error domains and codes, no path. Not a failure.
     public var evictionRefusal: String?
     /// Loupe's confirmed copies that are still on this Mac; later passes try them again.
@@ -34,6 +36,8 @@ public struct CloudUploadProgress: Sendable, Equatable {
     public var isWaiting: Bool
     /// When this pass last copied a file or had one confirmed.
     public var lastProgress: Date?
+    /// Copies the cloud can't upload that are being sent again.
+    public var stuck = 0
 
     public init(done: Int, total: Int, isWaiting: Bool = false) {
         self.done = done
@@ -52,6 +56,12 @@ public struct CloudUploadLimits: Sendable {
     public var stallTimeout: Duration = .seconds(600)
     /// Bytes per second.
     public var slowestUpload: Double = 250_000
+    /// A copy the cloud reports an upload error for this long is stuck, and is sent again: removed and copied anew.
+    /// One without an error is stuck after three times this, plus three times what its size needs at `slowestUpload`,
+    /// while the cloud confirms other files.
+    public var stuckAfter: Duration = .seconds(600)
+    /// How often a stuck copy is sent again before it is listed under Unable to Upload.
+    public var maxResends = 3
     public var pollInterval: Duration = .seconds(2)
     /// Between tries to make copies online-only that were refused.
     public var evictionRetryDelay: Duration = .seconds(5)
@@ -203,5 +213,15 @@ public final class CloudUploader: Sendable {
         guard let p = realpath(url.path, nil) else { return nil }
         defer { free(p) }
         return String(cString: p)
+    }
+}
+
+extension LibraryIndex {
+    /// Retry Upload: copies the cloud couldn't upload even when sent again, and that Unable to Upload lists, get their
+    /// tries again.
+    public func retryGivenUpUploads() throws {
+        try dbPool.write {
+            try $0.execute(sql: "UPDATE upload_state SET resends = 0 WHERE resends > 0 AND path IN (SELECT path FROM upload_failure)")
+        }
     }
 }

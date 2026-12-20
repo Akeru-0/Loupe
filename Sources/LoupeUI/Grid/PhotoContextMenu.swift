@@ -43,7 +43,7 @@ import LoupeIndex
         editWith?.systemImage = nil
 
         if model.query.scope == .unableToUpload {
-            menu.addItem(ClosureMenuItem("Retry Upload") { model.scheduleUpload() })
+            menu.addItem(ClosureMenuItem("Retry Upload") { model.retryFailedUploads() })
             menu.addItem(.separator())
         }
         if case .leavingSoon = model.query.scope {  // as Download Original: from the holding folder, without a download

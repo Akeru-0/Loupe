@@ -39,6 +39,11 @@ extension CloudUploadStatus {
         case .off: return nil
         case .running(let progress):
             guard progress.total > 0 else { return CloudUploadSummary(text: "Checking what to upload…", bar: .indeterminate) }
+            if progress.stuck > 0 {
+                return CloudUploadSummary(
+                    text: "\(cloud) can't upload \(CloudActivity.count(progress.stuck, "file")) · sending again",
+                    symbol: CloudUploadSummary.warning, bar: .fraction(min(Double(progress.done) / Double(progress.total), 1)))
+            }
             return CloudUploadSummary(
                 text: progress.isWaiting ? "Waiting for \(cloud)…"
                     : "Backing up \(progress.done.formatted()) of \(progress.total.formatted())",

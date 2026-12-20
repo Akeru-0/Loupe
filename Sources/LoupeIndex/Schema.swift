@@ -256,6 +256,10 @@ enum Schema {
             // A connected folder's icon (`ConnectedFolder.symbol`), filled in by `ConnectedStore.updateIndex`.
             try db.execute(sql: "ALTER TABLE connected_folder ADD COLUMN symbol TEXT")
         }
+        migrator.registerMigration("v17") { db in
+            // How often a copy the cloud couldn't upload was sent again (`CloudUploadLimits.maxResends`).
+            try db.execute(sql: "ALTER TABLE upload_state ADD COLUMN resends INTEGER NOT NULL DEFAULT 0")
+        }
         return migrator
     }
 

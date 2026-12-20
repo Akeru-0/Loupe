@@ -9,6 +9,7 @@ public struct RootView: View {
     private let toolbarRoom: State<ToolbarRoom>
     private let headingOffset: State<CGFloat>
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     public init(model: AppModel) {
         self.model = model
@@ -32,8 +33,6 @@ public struct RootView: View {
                 .navigationTitle(model.viewerPhotoID == nil ? model.selectedTitle : "")
                 .navigationSubtitle(subtitle)
         }
-        // Search lives at the top of the sidebar (like Notes/Mail) so the toolbar stays clear.
-        .searchable(text: $model.query.searchText, placement: .sidebar, prompt: "Search")
         .background(TitlebarCenterAccessory(offset: headingOffset.wrappedValue, content: TitlebarCenter(model: model)))
         .onChange(of: model.viewerPhotoID != nil) { _, open in
             toolbarRoom.wrappedValue.showsViewer = open
@@ -79,6 +78,7 @@ public struct RootView: View {
             LinkPasswordSheet(model: model, request: $0).id($0.id)
         }
         .onChange(of: model.settingsRequests) { openSettings() }
+        .onChange(of: model.cloudActivityRequests) { openWindow(id: CloudActivityView.windowID) }
         .overlay(alignment: .bottom) {
             let progress = model.notice == nil ? model.nextcloud.progress : nil
             if let text = model.notice ?? progress?.text {

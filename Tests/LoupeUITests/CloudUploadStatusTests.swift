@@ -13,6 +13,17 @@ import Testing
         #expect(text(true) == "Backing up… 12 of 300 files · waiting for Nextcloud to confirm")
     }
 
+    @Test func stuckFilesAreSaid() {
+        var progress = CloudUploadProgress(done: 300, total: 300, isWaiting: true)
+        progress.stuck = 3
+        let status = CloudUploadStatus.running(progress)
+        #expect(status.text(cloud: "Nextcloud") == "Backing up… 300 of 300 files · Nextcloud can't upload 3 files; Loupe is sending them again")
+        #expect(status.summary(cloud: "Nextcloud")?.text == "Nextcloud can't upload 3 files · sending again")
+        #expect(status.summary(cloud: "Nextcloud")?.symbol == CloudUploadSummary.warning)
+        progress.stuck = 0
+        #expect(CloudUploadStatus.running(progress).summary(cloud: "Nextcloud")?.text == "Waiting for Nextcloud…")
+    }
+
     @Test func runningSaysTheSpeedLimit() {
         func text(_ waiting: Bool, _ speed: Int) -> String {
             CloudUploadStatus.running(CloudUploadProgress(done: 12, total: 300, isWaiting: waiting))

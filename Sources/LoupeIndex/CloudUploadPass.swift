@@ -35,6 +35,8 @@ final class CloudUploadPass {
         var sha256: String?
         /// When the original was last brought back from the cloud.
         var downloadedAt: Double?
+        /// How often the copy was sent again because the cloud couldn't upload it.
+        var resends = 0
 
         func isAsLeft(_ stamp: Stamp) -> Bool {
             stamp.size == cloudSize && CloudUploadPass.sameTime(stamp.modified, cloudModified)
@@ -97,6 +99,16 @@ final class CloudUploadPass {
     private var shown = CloudUploadProgress(done: 0, total: 0)
     /// For the pass's last line in Cloud Activity.
     private var confirmedCount = 0, movedCount = 0
+    /// Copies the cloud reports an upload error for: since when without a break, and what it says.
+    private var erring: [String: (since: Duration, reason: String)] = [:]
+    /// When the pass first asked about each copy that waits.
+    private var waitingSince: [String: Duration] = [:]
+    /// Copies found stuck and sent again; those given up on in an earlier pass, and in this one: these aren't waited for.
+    private var stuck = Set<String>(), givenUp = Set<String>(), gaveUp = Set<String>()
+    /// The latest confirmation of any copy in the folder (seconds since 1970), and the last in this pass.
+    private var latestConfirmation: Double = 0
+    private var lastConfirmed: Duration?
+    private var photoIDs: [String: Int64] = [:]
 
     init(
         index: LibraryIndex, root: URL, destination: URL, folder: String, provider: any CloudProvider,
@@ -124,6 +136,7 @@ final class CloudUploadPass {
     func run() async throws -> CloudUploadReport {
         let photos = try listPhotos()
         current = Set(photos.flatMap(\.files))
+        for photo in photos { for file in photo.files { photoIDs[file] = photo.id } }
         report.total = current.count
         shown.total = current.count
         try loadRecords()
@@ -200,7 +213,7 @@ final class CloudUploadPass {
             do {
                 if let planError, !isUploaded(file, stamp) { throw planError }
                 if let (number, slot) = slots[file] { try await upload(file, stamp, number, slot) }
-                try clearFailure(file)
+                if givenUp.contains(file) { report.failed += 1 } else if !gaveUp.contains(file) { try clearFailure(file) }
             } catch {
                 if Self.endsPass(error) { throw error }
                 recordFailure(file, photoID: photo.id, message: error.localizedDescription)
@@ -255,18 +268,8 @@ final class CloudUploadPass {
         try checkFolderIsThere()  // or it would be created
         let start = time.now()
         let fm = FileManager.default
-        let source = Self.url(file, under: root)
-        let cloudFolder = Self.url((file as NSString).deletingLastPathComponent, under: destination)
-        try fm.createDirectory(at: cloudFolder, withIntermediateDirectories: true)
-        let temp = cloudFolder.appendingPathComponent(Self.tempPrefix + UUID().uuidString)
+        let (temp, sha) = try copyToTemp(file, into: (file as NSString).deletingLastPathComponent)
         defer { try? fm.removeItem(at: temp) }
-        try fm.copyItem(at: source, to: temp)
-        // A photo locked in Finder is copied locked, and could be neither renamed nor removed.
-        try fm.setAttributes([.immutable: false], ofItemAtPath: temp.path)
-        let sha = try FileHash.sha256(of: source, uncached: true)
-        guard try FileHash.sha256(of: temp, uncached: true) == sha else {
-            throw CloudUploadError.copyMismatch(source.lastPathComponent)
-        }
         // The folder may have changed since it was looked at; then the file gets the next name that fits.
         var (number, slot) = (number, planned)
         while true {
@@ -294,6 +297,29 @@ final class CloudUploadPass {
                 throw CocoaError(.fileWriteFileExists)
             }
             (number, slot) = next
+        }
+    }
+
+    /// The original copied to a hidden temp name in `cloudFolder`, and checked byte for byte. The caller removes it if it
+    /// isn't put in place.
+    private func copyToTemp(_ file: String, into cloudFolder: String) throws -> (temp: URL, sha: String) {
+        let fm = FileManager.default
+        let source = Self.url(file, under: root)
+        let folder = Self.url(cloudFolder, under: destination)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temp = folder.appendingPathComponent(Self.tempPrefix + UUID().uuidString)
+        do {
+            try fm.copyItem(at: source, to: temp)
+            // A photo locked in Finder is copied locked, and could be neither renamed nor removed.
+            try fm.setAttributes([.immutable: false], ofItemAtPath: temp.path)
+            let sha = try FileHash.sha256(of: source, uncached: true)
+            guard try FileHash.sha256(of: temp, uncached: true) == sha else {
+                throw CloudUploadError.copyMismatch(source.lastPathComponent)
+            }
+            return (temp, sha)
+        } catch {
+            try? fm.removeItem(at: temp)
+            throw error
         }
     }
 
@@ -540,12 +566,100 @@ final class CloudUploadPass {
         showWaiting(true)
         let settled = try confirm()
         if !refused.isEmpty, time.now() >= nextEvictions { try evictAgain(refused) }
-        if settled { return }
+        if try sendStuckAgain() || settled { return }
         let largest = waiting.keys.compactMap { records[$0]?.cloudSize }.max() ?? 0
-        if time.now() - lastProgress > max(limits.stallTimeout, .seconds(Double(largest) / limits.slowestUpload)) {
-            throw CloudUploadPause.noConfirmation
+        var timeout = max(limits.stallTimeout, .seconds(Double(largest) / limits.slowestUpload))
+        // A copy with an error gets the time to be found stuck and sent again.
+        if waiting.keys.contains(where: { erring[$0] != nil && records[$0].map(cloudTookOthers) == true }) {
+            timeout += limits.stuckAfter
         }
+        if time.now() - lastProgress > timeout { throw CloudUploadPause.noConfirmation }
         try await time.sleep(limits.pollInterval)
+    }
+
+    /// Sends the stuck copies again, or gives up on those sent `maxResends` times already. Whether there were any.
+    private func sendStuckAgain() throws -> Bool {
+        let now = time.now()
+        var found = false
+        for path in waiting.keys.sorted() {
+            guard let record = records[path], let reason = stuckReason(path, record, now) else { continue }
+            found = true
+            activity.warning(.confirm, "\(record.cloudPath) is stuck: \(reason)")
+            (erring[path], waitingSince[path]) = (nil, nil)
+            guard record.resends < limits.maxResends else {
+                giveUp(path, reason)
+                continue
+            }
+            stuck.insert(path)
+            shown.stuck = stuck.count
+            do { try resend(path, record) } catch {
+                if Self.endsPass(error) { throw error }
+                if let id = photoIDs[path] { recordFailure(path, photoID: id, message: error.localizedDescription) }
+            }
+        }
+        if found { progress(shown) }
+        return found
+    }
+
+    /// Why the copy is stuck, if it is: the cloud reported an upload error for `stuckAfter` without a break, or hasn't
+    /// confirmed it for far longer than its size needs while it confirms other files. Only once the cloud has confirmed
+    /// something since the copy was made: one that is offline or closed confirms nothing, and the pass pauses instead.
+    private func stuckReason(_ path: String, _ record: Record, _ now: Duration) -> String? {
+        guard record.isOurs, record.confirmedAt == nil, cloudTookOthers(record) else { return nil }
+        if let error = erring[path], now - error.since >= limits.stuckAfter { return error.reason }
+        guard let since = waitingSince[path], let last = lastConfirmed, last > since, now - last < limits.stuckAfter
+        else { return nil }
+        let waited = now - since
+        guard waited >= (limits.stuckAfter + .seconds(Double(record.cloudSize) / limits.slowestUpload)) * 3 else { return nil }
+        let units: Set<Duration.UnitsFormatStyle.Unit> = [.hours, .minutes, .seconds]
+        return "the cloud hasn't confirmed it in \(waited.formatted(.units(allowed: units, width: .wide, maximumUnitCount: 2))) "
+            + "while it confirms other files"
+    }
+
+    /// Whether the cloud has confirmed a copy since this one was made, or the copy was sent again already.
+    private func cloudTookOthers(_ record: Record) -> Bool { record.resends > 0 || latestConfirmation > record.uploadedAt }
+
+    /// Removes Loupe's copy and copies the original again to the same name, which the cloud takes as a new file. Only a
+    /// copy that is unconfirmed and as Loupe left it, of an original that hasn't changed; otherwise the pass stops
+    /// waiting for it, and a later one looks at it again. The try is written down before anything is removed. If Loupe
+    /// stops before the new copy is in place, the next pass finds the copy gone and uploads it again (`confirm`).
+    private func resend(_ path: String, _ record: Record) throws {
+        let target = Self.url(record.cloudPath, under: destination)
+        guard let cloud = FileHash.stamp(target), record.isAsLeft(cloud),
+            let stamp = FileHash.stamp(Self.url(path, under: root)), stamp.size == record.size, stamp.modified == record.modified,
+            try !isOnlyCopy(record.cloudPath)
+        else {
+            waiting[path] = nil
+            stuck.remove(path)
+            shown.stuck = stuck.count
+            return
+        }
+        var counted = record
+        counted.resends += 1
+        try save(counted)
+        activity.info(.upload, "Sending \(record.cloudPath) again (\(counted.resends) of \(limits.maxResends))")
+        try checkFolderIsThere()
+        let start = time.now()
+        let fm = FileManager.default
+        try fm.removeItem(at: target)
+        let (temp, sha) = try copyToTemp(path, into: (record.cloudPath as NSString).deletingLastPathComponent)
+        defer { try? fm.removeItem(at: temp) }
+        try fm.moveItem(at: temp, to: target)  // never replaces a file
+        try recordCopy(path, stamp, record.cloudPath, sha, start: start, resends: counted.resends)
+    }
+
+    /// Stops waiting for a copy the cloud couldn't upload even when sent again. It stays as it is, Unable to Upload lists
+    /// it with the cloud's reason, and later passes don't wait for it until Retry Upload (`retryGivenUpUploads`).
+    private func giveUp(_ path: String, _ reason: String) {
+        waiting[path] = nil
+        stuck.remove(path)
+        shown.stuck = stuck.count
+        guard let id = photoIDs[path] else { return }  // no longer in the library
+        gaveUp.insert(path)
+        report.givenUp += 1
+        recordFailure(
+            path, photoID: id,
+            message: "The cloud couldn't upload it, even sent again \(CloudActivity.count(limits.maxResends, "time")): \(reason)")
     }
 
     /// Asks about the copies that wait, and makes the confirmed ones online-only. Whether any is settled.
@@ -564,10 +678,17 @@ final class CloudUploadPass {
                     record.isEvicted = evict(url, record.cloudPath)
                     if !record.isEvicted { refused.insert(path) }
                     record.confirmedAt = Date().timeIntervalSince1970
+                    lastConfirmed = now
                     confirmedCount += 1
                     activity.success(
                         .confirm, "Confirmed \(record.cloudPath)" + (record.isEvicted ? ", now online-only" : ", still on this Mac"))
                 } else {
+                    if waitingSince[path] == nil { waitingSince[path] = now }
+                    if let reason = provider.uploadError(url) {
+                        erring[path] = (erring[path]?.since ?? now, reason)
+                    } else {
+                        erring[path] = nil
+                    }
                     continue
                 }
                 try save(record)
@@ -577,6 +698,8 @@ final class CloudUploadPass {
                 activity.warning(.confirm, "\(record.cloudPath) was removed before the cloud confirmed it; it is uploaded again")
             }
             waiting[path] = nil
+            (erring[path], waitingSince[path]) = (nil, nil)
+            if stuck.remove(path) != nil { shown.stuck = stuck.count }
             settled = true
             noteProgress()
         }
@@ -644,13 +767,18 @@ final class CloudUploadPass {
         }
     }
 
-    private func recordCopy(_ file: String, _ stamp: Stamp, _ cloudPath: String, _ sha: String, start: Duration) throws {
+    /// `resends`: how often the file was sent again, if this is one of those times.
+    private func recordCopy(
+        _ file: String, _ stamp: Stamp, _ cloudPath: String, _ sha: String, start: Duration, resends: Int = 0
+    ) throws {
         lastCopy = (start, stamp.size)
         let cloud = FileHash.stamp(Self.url(cloudPath, under: destination)) ?? stamp
         try save(Record(
             folder: folder, path: file, size: stamp.size, modified: stamp.modified, cloudPath: cloudPath,
             cloudSize: cloud.size, cloudModified: cloud.modified, isOurs: true, sha256: sha,
-            downloadedAt: records[file]?.downloadedAt))
+            downloadedAt: records[file]?.downloadedAt, resends: resends))
+        givenUp.remove(file)
+        gaveUp.remove(file)
         let name = (cloudPath as NSString).lastPathComponent, parent = (cloudPath as NSString).deletingLastPathComponent
         if names[parent]?[Self.key(name)]?.contains(name) != true {
             names[parent, default: [:]][Self.key(name), default: []].append(name)
@@ -710,6 +838,7 @@ final class CloudUploadPass {
 
     private func save(_ record: Record) throws {
         try index.dbPool.write { try record.insert($0) }
+        if let confirmed = record.confirmedAt { latestConfirmation = max(latestConfirmation, confirmed) }
         records[record.path] = record
         owners[Self.key(record.cloudPath)] = record.path
     }
@@ -799,7 +928,14 @@ final class CloudUploadPass {
         for record in loaded.0 {
             records[record.path] = record
             owners[Self.key(record.cloudPath)] = record.path
-            if tracksUploads, record.isOurs, record.confirmedAt == nil { waiting[record.path] = time.now() }
+            if let confirmed = record.confirmedAt { latestConfirmation = max(latestConfirmation, confirmed) }
+            guard tracksUploads, record.isOurs, record.confirmedAt == nil else { continue }
+            // Given up on in an earlier pass, and still listed under Unable to Upload.
+            if record.resends >= limits.maxResends, failing.contains(record.path) {
+                givenUp.insert(record.path)
+            } else {
+                waiting[record.path] = time.now()
+            }
         }
     }
 

@@ -26,6 +26,25 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
     func freeSpace(at folder: URL) -> Int64? { lock.withLock { isFull ? 0 : .max } }
 }
 
+/// A cloud that confirms everything but IMG_1.jpg, which it can't upload, however often it is sent.
+private final class StuckCloud: CloudProvider, @unchecked Sendable {
+    func tracksUploads(_ folder: URL) -> Bool { true }
+    func isUploaded(_ file: URL) -> Bool { file.lastPathComponent != "IMG_1.jpg" }
+    func uploadError(_ file: URL) -> String? { file.lastPathComponent == "IMG_1.jpg" ? "Can't sync (Domain -2005)" : nil }
+    func evict(_ file: URL) throws {}
+    func freeSpace(at folder: URL) -> Int64? { .max }
+}
+
+/// Notices as they were posted, and the last one's click.
+@MainActor private final class FakeNotifier: UploadNotifier {
+    var posted: [(text: String, target: UploadNoticeTarget)] = []
+    var click: ((UploadNoticeTarget) -> Void)?
+    func post(_ text: String, opens target: UploadNoticeTarget, onClick: @escaping @MainActor @Sendable (UploadNoticeTarget) -> Void) {
+        posted.append((text, target))
+        click = onClick
+    }
+}
+
 /// A connection the test plugs in and out.
 @MainActor private final class FakeNetwork: NetworkConnection {
     private var onChange: (@MainActor @Sendable (Bool) -> Void)?
@@ -271,6 +290,45 @@ private final class FakeVolume: CloudProvider, @unchecked Sendable {
         network.isOnline = true
         try await Task.sleep(for: .milliseconds(300))
         #expect(model.uploadTask == nil && model.uploadStatus == .off)
+        await model.library?.stop()
+    }
+
+    /// A pass where IMG_1 is stuck, sent again once and given up on.
+    private func stuckPass(appIsActive: Bool) async throws -> (AppModel, FakeNotifier) {
+        try lib.addJPEG("IMG_2.jpg")
+        let model = try await openModel(retry: .seconds(60))
+        let notifier = FakeNotifier()
+        model.uploadNotifier = notifier
+        model.appIsActive = { appIsActive }
+        model.uploadProvider = StuckCloud()
+        model.uploadSpeed = 0
+        var limits = CloudUploadLimits()
+        limits.reserve = 0
+        limits.pollInterval = .milliseconds(20)
+        limits.stuckAfter = .milliseconds(200)
+        limits.maxResends = 1
+        model.uploadLimits = limits
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.givenUp == 1 && model.sidebar.flatMap(\.items).contains { $0.scope == .unableToUpload } }
+        return (model, notifier)
+    }
+
+    @Test func aStuckFileInTheBackgroundAndGivingUpPostOneNoticeEach() async throws {
+        let (model, notifier) = try await stuckPass(appIsActive: false)
+        #expect(notifier.posted.map(\.target) == [.cloudActivity, .unableToUpload])  // stuck twice, posted once
+        #expect(notifier.posted.first?.text == "\(model.cloudName) can't upload 1 file. Loupe is sending it again.")
+        #expect(model.uploadSummary?.text == "1 file not uploaded")
+        let requests = model.cloudActivityRequests
+        notifier.click?(.cloudActivity)
+        #expect(model.cloudActivityRequests == requests + 1)
+        notifier.click?(.unableToUpload)
+        #expect(model.query.scope == .unableToUpload)
+        await model.library?.stop()
+    }
+
+    @Test func inFrontOnlyGivingUpIsPosted() async throws {
+        let (model, notifier) = try await stuckPass(appIsActive: true)
+        #expect(notifier.posted.map(\.target) == [.unableToUpload])
         await model.library?.stop()
     }
 }
