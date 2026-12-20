@@ -42,7 +42,7 @@ public struct SettingsView: View {
                     ConnectedFoldersSection(model: model)
                 }
             }
-            Tab("Sidebar", systemImage: "sidebar.left", value: SettingsTab.sidebar) { page { SidebarSettingsSection(model: model) } }
+            Tab("Sidebar", systemImage: "sidebar.left", value: SettingsTab.sidebar) { scrollingPage { SidebarSettingsSection(model: model) } }
             Tab("Editing", systemImage: "pencil", value: SettingsTab.editing) { page { editingSection } }
             Tab("Sharing", systemImage: "square.and.arrow.up", value: SettingsTab.sharing) { page { sharingSection } }
             Tab("Updates", systemImage: "arrow.down.circle", value: SettingsTab.updates) { page { UpdatesSection(model: model) } }
@@ -55,6 +55,13 @@ public struct SettingsView: View {
         Form { content() }
             .formStyle(.grouped)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// A tab too long for the screen: a usual height, and its form scrolls.
+    private func scrollingPage(@ViewBuilder _ content: () -> some View) -> some View {
+        Form { content() }
+            .formStyle(.grouped)
+            .frame(height: 520)
     }
 
     // MARK: - Sections
