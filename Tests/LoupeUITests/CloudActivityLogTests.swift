@@ -57,6 +57,19 @@ import Testing
         #expect(try Data(contentsOf: dir.appendingPathComponent("cloud.log")).count == 600)
     }
 
+    @Test func aFileDeletedMeanwhileIsMadeAgain() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = CloudLogFile(directory: dir)
+        file.append("one\n")
+        try FileManager.default.removeItem(at: dir)  // a cleaning app
+        file.append("two\n")
+        #expect(try String(contentsOf: file.url, encoding: .utf8) == "two\n")
+        try FileManager.default.removeItem(at: file.url)
+        file.append("three\n")
+        file.append("four\n")
+        #expect(try String(contentsOf: file.url, encoding: .utf8) == "three\nfour\n")
+    }
+
     @Test func onlyTheLatestLinesAreKept() {
         let log = CloudActivityModel(logFile: nil)
         log.append((1...4_990).map { event("\($0)") })

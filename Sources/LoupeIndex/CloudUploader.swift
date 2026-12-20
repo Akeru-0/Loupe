@@ -67,6 +67,9 @@ public struct CloudUploadLimits: Sendable {
     public var evictionRetryDelay: Duration = .seconds(5)
     /// Temp files an interrupted pass left are removed after this many seconds.
     public var staleTempAge: TimeInterval = 86_400
+    /// Seconds between full checks of the upload folder (`CloudUploadPass.checkEverything`); other passes look only at
+    /// the folders of files that are new or changed.
+    public var fullCheckInterval: TimeInterval = 3 * 86_400
 
     public init() {}
 }
@@ -217,6 +220,26 @@ public final class CloudUploader: Sendable {
 }
 
 extension LibraryIndex {
+    /// When the upload folder (as `CloudUploader.recordedPath`) last had a full check; nil if it never had one.
+    public func lastFullCheck(ofFolder folder: String) throws -> Date? {
+        try dbPool.read {
+            try String.fetchOne($0, sql: "SELECT value FROM library_meta WHERE key = ?", arguments: ["fullCheck:" + folder])
+        }.flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
+    }
+
+    /// nil: the next pass to that folder is a full check.
+    public func setLastFullCheck(_ date: Date?, ofFolder folder: String) throws {
+        try dbPool.write { db in
+            if let date {
+                try db.execute(
+                    sql: "INSERT OR REPLACE INTO library_meta(key, value) VALUES (?, ?)",
+                    arguments: ["fullCheck:" + folder, String(date.timeIntervalSince1970)])
+            } else {
+                try db.execute(sql: "DELETE FROM library_meta WHERE key = ?", arguments: ["fullCheck:" + folder])
+            }
+        }
+    }
+
     /// Retry Upload: copies the cloud couldn't upload even when sent again, and that Unable to Upload lists, get their
     /// tries again.
     public func retryGivenUpUploads() throws {

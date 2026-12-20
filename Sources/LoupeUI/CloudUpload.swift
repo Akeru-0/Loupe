@@ -63,6 +63,9 @@ extension CloudUploadReport {
 extension AppModel {
     private static let uploadFoldersKey = "upload.folders"
     private static let uploadSpeedKey = "upload.speed"
+    private static let fullCheckDaysKey = "upload.fullCheckDays"
+    /// Daily, every 3 days, weekly.
+    static let fullCheckChoices = [1, 3, 7]
     /// MB/s; 0 is no limit.
     static let uploadSpeeds = [0, 10, 5, 2, 1]
 
@@ -78,7 +81,11 @@ extension AppModel {
         if let url {
             do { try checkNotConnected(url) } catch { return present(error) }
         }
-        if url?.path != uploadFolder?.path { turnOffRemoval() }
+        if url?.path != uploadFolder?.path {
+            turnOffRemoval()
+            // The first pass to a newly chosen folder is a full check.
+            if let url { try? library?.index.setLastFullCheck(nil, ofFolder: CloudUploader.recordedPath(of: url)) }
+        }
         uploadFoldersByRoot[effectiveSettings.rootPath] = url?.path
         if let data = try? JSONEncoder().encode(uploadFoldersByRoot) {
             preferences.set(String(decoding: data, as: UTF8.self), forKey: Self.uploadFoldersKey)
@@ -101,6 +108,26 @@ extension AppModel {
         }
     }
 
+    /// For all libraries; the next pass follows it.
+    func setFullCheckDays(_ days: Int) {
+        fullCheckDays = days
+        preferences.set(String(days), forKey: Self.fullCheckDaysKey)
+    }
+
+    func loadFullCheckDays() {
+        if let saved = preferences.string(forKey: Self.fullCheckDaysKey).flatMap(Int.init), Self.fullCheckChoices.contains(saved) {
+            fullCheckDays = saved
+        }
+    }
+
+    /// Check Now: the next pass, which starts now or after the running one, is a full check.
+    func checkWholeBackupNow() {
+        guard let folder = uploadFolder, let library else { return }
+        try? library.index.setLastFullCheck(nil, ofFolder: CloudUploader.recordedPath(of: folder))
+        cloudActivity.info(.retry, "Check Now")
+        scheduleUpload()
+    }
+
     func loadUploadFolders() {
         uploadFoldersByRoot = preferences.string(forKey: Self.uploadFoldersKey)
             .flatMap { try? JSONDecoder().decode([String: String].self, from: Data($0.utf8)) } ?? [:]
@@ -114,9 +141,11 @@ extension AppModel {
             uploadPending = true
             return
         }
+        var limits = uploadLimits
+        limits.fullCheckInterval = Double(fullCheckDays) * 86_400
         let uploader = CloudUploader(
             index: library.index, root: library.location.rootURL, destination: folder, provider: uploadProvider,
-            limits: uploadLimits, speed: uploadSpeedLimit, covering: Set(coveringFolders), activity: cloudActivity)
+            limits: limits, speed: uploadSpeedLimit, covering: Set(coveringFolders), activity: cloudActivity)
         uploadNoticesPosted = []
         uploadRetry?.cancel()
         uploadRetry = nil

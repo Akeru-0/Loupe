@@ -146,7 +146,7 @@ final class CloudUploadPass {
             moved[record.size, default: []].append(record.path)
         }
         if !moved.isEmpty { deleted = try deletedFiles() }
-        removeStaleTempFiles()
+        if try isFullCheckDue() { try checkEverything() }
         do {
             if tracksUploads { try evictAgain(Array(records.keys)) }  // refused in an earlier pass
             if !waiting.isEmpty {  // copied by an earlier pass
@@ -458,18 +458,22 @@ final class CloudUploadPass {
     /// tell them apart.
     private func existingPath(_ path: String, preferring own: String?) throws -> String? {
         let folder = (path as NSString).deletingLastPathComponent
-        if names[folder] == nil {
-            var listed: [String: [String]] = [:]
-            do {
-                for name in try FileManager.default.contentsOfDirectory(atPath: Self.url(folder, under: destination).path) {
-                    listed[Self.key(name), default: []].append(name)
-                }
-            } catch CocoaError.fileReadNoSuchFile {}
-            names[folder] = listed
-        }
         let name = (path as NSString).lastPathComponent
-        let found = (names[folder]?[Self.key(name)] ?? []).map { folder.isEmpty ? $0 : folder + "/" + $0 }
+        let found = (try names(in: folder)[Self.key(name)] ?? []).map { folder.isEmpty ? $0 : folder + "/" + $0 }
         return found.first { $0 == own } ?? found.first { $0 == path } ?? found.first
+    }
+
+    /// The names in a cloud folder, by `key`, listed once a pass: listing a File Provider folder may ask the server.
+    private func names(in folder: String) throws -> [String: [String]] {
+        if let known = names[folder] { return known }
+        var listed: [String: [String]] = [:]
+        do {
+            for name in try provider.contents(ofFolder: Self.url(folder, under: destination)) {
+                listed[Self.key(name), default: []].append(name)
+            }
+        } catch CocoaError.fileReadNoSuchFile {}
+        names[folder] = listed
+        return listed
     }
 
     /// The number in the file's cloud name; nil if it isn't uploaded.
@@ -939,14 +943,68 @@ final class CloudUploadPass {
         }
     }
 
+    /// Whether this pass is a full check: the folder never had one, or the last is `fullCheckInterval` ago (or in the
+    /// future, as after the Mac's clock was changed).
+    private func isFullCheckDue() throws -> Bool {
+        guard let last = try index.lastFullCheck(ofFolder: folder) else { return true }
+        return !(0..<limits.fullCheckInterval).contains(Date().timeIntervalSince(last))
+    }
+
+    /// What only a full check does, as it looks at every folder and copy: removes the temp files that an interrupted
+    /// pass left, and compares each copy the pass doesn't wait for with Loupe's record of it (no listing, nothing
+    /// read). Other passes trust the record. The folders listed here aren't listed again in this pass.
+    private func checkEverything() throws {
+        let paths = current.union(records.values.map(\.cloudPath))
+        let folders = Set(paths.map { ($0 as NSString).deletingLastPathComponent })
+        activity.info(.upload, "Full check started (\(CloudActivity.count(folders.count, "folder")))")
+        try removeStaleTempFiles(in: folders)
+        let (checked, found) = try checkCopies()
+        let now = Date()
+        try index.setLastFullCheck(now, ofFolder: folder)
+        let next = now.addingTimeInterval(limits.fullCheckInterval).formatted(date: .abbreviated, time: .shortened)
+        activity.success(.upload, "Full check finished (\(CloudActivity.count(folders.count, "folder")), "
+            + (checked == 1 ? "1 copy" : "\(checked.formatted()) copies") + " checked, "
+            + (found == 0 ? "none" : found.formatted()) + " missing or changed); next one \(next)")
+    }
+
+    /// Loupe's record of each copy against what is in the upload folder now. A copy that is gone is forgotten, so the
+    /// photo is uploaded again in this pass; one whose size changed too, so the photo goes next to it as `IMG_1 (2).jpg`;
+    /// one changed otherwise is no longer Loupe's, and stays. Not for an original that is only in the cloud: Loupe
+    /// can't upload it again, so it only says so. How many were compared, and found missing or changed.
+    private func checkCopies() throws -> (checked: Int, found: Int) {
+        var checked = 0, found = 0
+        for (path, record) in records.sorted(by: { $0.key < $1.key })
+        where current.contains(path) && waiting[path] == nil && !givenUp.contains(path) {
+            try Task.checkCancellation()
+            checked += 1
+            let cloud = FileHash.stamp(Self.url(record.cloudPath, under: destination))
+            if let cloud, record.isAsLeft(cloud) { continue }
+            found += 1
+            if try isOnlyCopy(record.cloudPath) {
+                activity.error(.upload, "\(record.cloudPath) is " + (cloud == nil ? "missing from" : "changed in")
+                    + " the upload folder, and its original isn't on this Mac")
+            } else if let cloud, cloud.size == record.cloudSize {
+                var changed = record
+                changed.isOurs = false
+                try save(changed)
+                activity.warning(.upload, "\(record.cloudPath) was changed in the upload folder; it is no longer Loupe's copy")
+            } else {
+                try forget(record)
+                activity.warning(.upload, "\(record.cloudPath) is " + (cloud == nil ? "missing from" : "changed in")
+                    + " the upload folder; the photo is uploaded again")
+            }
+        }
+        return (checked, found)
+    }
+
     /// Only in the folders Loupe uploads to. A temp file keeps its original's dates, so its age is the time its
     /// attributes were last changed.
-    private func removeStaleTempFiles() {
+    private func removeStaleTempFiles(in folders: Set<String>) throws {
         let fm = FileManager.default
-        let paths = current.union(records.values.map(\.cloudPath))
-        for folder in Set(paths.map { ($0 as NSString).deletingLastPathComponent }) {
+        for folder in folders.sorted() {
+            try Task.checkCancellation()
             let url = Self.url(folder, under: destination)
-            for name in (try? fm.contentsOfDirectory(atPath: url.path)) ?? []
+            for name in ((try? names(in: folder)) ?? [:]).values.joined()
             where name.hasPrefix(Self.tempPrefix) && UUID(uuidString: String(name.dropFirst(Self.tempPrefix.count))) != nil {
                 let temp = url.appendingPathComponent(name)
                 var st = stat()

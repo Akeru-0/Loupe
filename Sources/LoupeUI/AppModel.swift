@@ -130,6 +130,8 @@ public struct SidebarGroup: Identifiable, Sendable {
         didSet { uploadSpeedLimit.bytesPerSecond = uploadSpeed > 0 ? Double(uploadSpeed) * 1_000_000 : nil }
     }
     @ObservationIgnored let uploadSpeedLimit = CloudUploadSpeed(bytesPerSecond: 5_000_000)
+    /// Days between full checks of the upload folder (`setFullCheckDays`), for all libraries.
+    var fullCheckDays = 3
     @ObservationIgnored var uploadTask: Task<Void, Never>?
     @ObservationIgnored var cancelledUpload: Task<Void, Never>?
     @ObservationIgnored var uploadPending = false
@@ -335,6 +337,7 @@ public struct SidebarGroup: Identifiable, Sendable {
         loadUploadFolders()
         loadRemovalSettings()
         loadUploadSpeed()
+        loadFullCheckDays()
         loadKeepDays()
         loadConnectedPaths()
         cloudFolders = CloudFolders.all(in: preferences)

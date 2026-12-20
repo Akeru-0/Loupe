@@ -31,6 +31,7 @@ private final class FakeCloud: CloudProvider, @unchecked Sendable {
     var onCopy: (@Sendable () -> Void)?
     private var errors: [String: String] = [:]
     private var neverConfirmed = Set<String>()
+    private var listings: [String] = []
     /// Upload errors by name, as a sync app that gave up on a file reports them.
     var uploadErrors: [String: String] {
         get { lock.withLock { errors } }
@@ -45,6 +46,14 @@ private final class FakeCloud: CloudProvider, @unchecked Sendable {
     init(folder: URL) { self.folder = folder }
 
     func evictionTries(_ name: String) -> Int { lock.withLock { evictions[name] ?? 0 } }
+    /// The folders listed, relative to the cloud folder, in order: a File Provider may ask the server for each.
+    var listed: [String] { lock.withLock { listings } }
+    func forgetListings() { lock.withLock { listings = [] } }
+
+    func contents(ofFolder url: URL) throws -> [String] {
+        lock.withLock { listings.append(url.path == folder.path ? "" : String(url.path.dropFirst(folder.path.count + 1))) }
+        return try FileManager.default.contentsOfDirectory(atPath: url.path)
+    }
     var evicted: [String] { lock.withLock { evictedPaths.sorted() } }
     var most: (files: Int, bytes: Int64) { lock.withLock { mostUnconfirmed } }
 
@@ -961,7 +970,109 @@ private final class FakeTime: @unchecked Sendable {
         var limits = Env.limits
         limits.staleTempAge = -1
         _ = try await e.upload(limits)
+        #expect(e.cloudFiles().contains(temp))  // only a full check looks for them
+        limits.fullCheckInterval = 0
+        _ = try await e.upload(limits)
         #expect(e.cloudFiles() == ["Trip/.loupe-upload-notes", "Trip/IMG_1.jpg"])
+    }
+
+    // MARK: - Asking the cloud little
+
+    /// Photos in three folders, uploaded and confirmed; the first pass was a full check.
+    private func backedUp() async throws -> Env {
+        let e = try Env()
+        for path in ["IMG_1.jpg", "Trip/IMG_2.jpg", "Trip/Day 2/IMG_3.jpg", "Home/IMG_4.jpg"] {
+            try e.lib.addFile(path, bytes: Data(path.utf8))
+        }
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 4)
+        #expect(Set(e.provider.listed) == ["", "Trip", "Trip/Day 2", "Home"] && e.provider.listed.count == 4)
+        e.provider.forgetListings()
+        return e
+    }
+
+    private func lastFullCheck(_ e: Env) throws -> Date? {
+        try e.library.index.lastFullCheck(ofFolder: CloudUploader.recordedPath(of: e.cloud))
+    }
+
+    private func fullCheck(_ e: Env, daysAgo days: Double) throws {
+        try e.library.index.setLastFullCheck(
+            Date().addingTimeInterval(-days * 86_400), ofFolder: CloudUploader.recordedPath(of: e.cloud))
+    }
+
+    @Test func aPassWithNothingNewListsNoFolder() async throws {
+        let e = try await backedUp()
+        #expect(try await e.upload().uploaded == 0)
+        #expect(e.provider.listed == [])
+    }
+
+    @Test func aNewFileListsOnlyItsOwnFolder() async throws {
+        let e = try await backedUp()
+        try e.lib.addFile("Trip/IMG_5.jpg", bytes: Data("five".utf8))
+        try Data("changed".utf8).write(to: e.lib.url("Trip/IMG_2.jpg"))
+        _ = await e.library.initialSync()
+        #expect(try await e.upload().uploaded == 2)
+        #expect(e.provider.listed == ["Trip"])
+    }
+
+    @Test func aFullCheckListsEveryFolderOnceItIsDue() async throws {
+        let e = try await backedUp()
+        let first = try #require(try lastFullCheck(e))
+        try fullCheck(e, daysAgo: 2.9)
+        _ = try await e.upload()
+        #expect(e.provider.listed == [])  // every 3 days unless chosen otherwise
+
+        try fullCheck(e, daysAgo: 3.1)
+        _ = try await e.upload()
+        #expect(Set(e.provider.listed) == ["", "Trip", "Trip/Day 2", "Home"] && e.provider.listed.count == 4)
+        #expect(try #require(try lastFullCheck(e)) >= first)
+        e.provider.forgetListings()
+        _ = try await e.upload()
+        #expect(e.provider.listed == [])
+
+        var daily = Env.limits
+        daily.fullCheckInterval = 86_400
+        try fullCheck(e, daysAgo: 1.1)
+        _ = try await e.upload(daily)
+        #expect(e.provider.listed.count == 4)
+    }
+
+    @Test func aForgottenFullCheckIsDue() async throws {
+        let e = try await backedUp()
+        try e.library.index.setLastFullCheck(nil, ofFolder: CloudUploader.recordedPath(of: e.cloud))
+        let lines = Lines()
+        _ = try await CloudUploader(
+            index: e.library.index, root: e.lib.root, destination: e.cloud, provider: e.provider, limits: Env.limits,
+            speed: CloudUploadSpeed(bytesPerSecond: nil), time: FakeTime().time, activity: lines.activity
+        ).run()
+        #expect(e.provider.listed.count == 4)
+        #expect(lines.count(.info, .upload, "Full check started (4 folders)") == 1)
+        #expect(lines.count(.success, .upload, "Full check finished (4 folders, 4 copies checked, none missing or changed); next one ") == 1)
+    }
+
+    @Test func aCopyDeletedInTheCloudIsUploadedAgainAtTheNextFullCheck() async throws {
+        let e = try await backedUp()
+        try FileManager.default.removeItem(at: e.cloud.appendingPathComponent("Trip/IMG_2.jpg"))
+        #expect(try await e.upload().uploaded == 0)  // not looked at until the full check
+        try fullCheck(e, daysAgo: 4)
+        #expect(try await e.upload().uploaded == 1)
+        #expect(e.cloudText("Trip/IMG_2.jpg") == "Trip/IMG_2.jpg")
+        #expect(try await e.upload().uploaded == 0)
+    }
+
+    @Test func aCopyChangedInTheCloudIsFoundAtTheNextFullCheck() async throws {
+        let e = try await backedUp()
+        // Another size: the photo goes next to it. The same size at another time: no longer Loupe's, nothing read.
+        let resized = e.cloud.appendingPathComponent("Trip/IMG_2.jpg"), touched = e.cloud.appendingPathComponent("Home/IMG_4.jpg")
+        chmod(resized.path, 0o644)
+        try Data("someone else's copy".utf8).write(to: resized)
+        try e.setModified(touched, Date(timeIntervalSince1970: 1_000_000))
+        try fullCheck(e, daysAgo: 4)
+        #expect(try await e.upload().uploaded == 1)
+        #expect(e.cloudText("Trip/IMG_2.jpg") == "someone else's copy")
+        #expect(e.cloudText("Trip/IMG_2 (2).jpg") == "Trip/IMG_2.jpg")
+        let rows = try await uploadState(e)
+        #expect(rows["Home/IMG_4.jpg"]?.isOurs == false && rows["Trip/IMG_2.jpg"]?.cloudPath == "Trip/IMG_2 (2).jpg")
     }
 
     @Test func cancellingAtAnyPointLosesNothing() async throws {

@@ -20,8 +20,13 @@ final class CloudLogFile {
 
     var url: URL { directory.appendingPathComponent(Self.name) }
 
+    /// One call per batch. A file deleted meanwhile (a cleaning app) is made again, with its folder.
     func append(_ text: String) {
         let data = Data(text.utf8)
+        if handle != nil, !FileManager.default.fileExists(atPath: url.path) {
+            try? handle?.close()
+            handle = nil
+        }
         if handle == nil { open() }
         if size > 0, size + Int64(data.count) > maxBytes { rotate() }
         guard let handle else { return }

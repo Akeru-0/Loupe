@@ -675,6 +675,18 @@ you turn on [Free up space](#free-up-space-on-this-mac).
   folder too, with its sidecar, instead of being uploaded again. Only if it is the same file, and only Loupe's own copy.
   The cloud confirms it again at its new place. A folder that the move left empty is removed.
 - **When it runs:** after start-up, after changes, or with **Upload Now**.
+- **Asks the cloud little:** listing a folder in a sync app's folder can make the app ask its server, so a backup looks
+  only at the folders of photos that are new, changed, waiting for the cloud or being moved. A backup with nothing new
+  lists no folder. What it knows about photos that are backed up comes from its own record.
+- **Checks the whole backup** every 3 days, or **Daily** or **Weekly** as chosen in **Settings ▸ Cloud** (for all
+  libraries); **Check Now** does it with the next backup, and the first backup to a newly chosen folder is one. It lists
+  every folder Loupe uploads to and removes temp files that an interrupted backup left there for more than a day, and
+  compares each backed-up copy with Loupe's record of it, without reading it. A copy that was deleted in the cloud is
+  uploaded again; one that someone replaced with another size gets the photo next to it as `IMG_1 (2).jpg`; one changed
+  otherwise is no longer Loupe's, so Loupe never replaces it or makes it online-only. If the original is only in the
+  cloud, Loupe only says so in Cloud Activity. Between checks such changes go unnoticed, and a leftover temp file
+  stays until the next check. Free up space doesn't depend on it: it checks each cloud copy itself, right before it
+  moves an original.
 - **Pauses** when less than 10 GB would stay free, or when nothing is confirmed for 10 minutes (longer for large
   videos), for example because the sync app is closed. **Settings ▸ Cloud** and the bottom of the sidebar say why. Loupe tries again after
   15 minutes, also when the folder isn't available, and continues where it stopped. **Upload Now** does so at once.
@@ -821,7 +833,8 @@ Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at 
 
 - **Each line:** time, kind (UPLOAD, CONFIRM, DOWNLOAD, REMOVE, PUT BACK, MOVE, ALBUM, RETRY, NETWORK) and what happened, such
   as `14:35:02  UPLOAD    Copied Trip/IMG_1.jpg (2.4 MB)`. Errors are red, warnings orange, success green.
-- **What it shows:** each backup pass's start and end with counts; each file copied, found there already, confirmed by
+- **What it shows:** each backup pass's start and end with counts; each full check's start and end, with the folders
+  listed, the copies compared, what was missing or changed, and when the next one is due; each file copied, found there already, confirmed by
   the cloud or made online-only; waits for the cloud, pauses and why; files that couldn't be uploaded; copies the cloud can't upload, with its reason,
   each time one is sent again, and when Loupe gives up on one; when the next try
   comes, Try Now and Upload Now, going offline and coming back; each original downloaded or not, moved to the holding
@@ -834,7 +847,8 @@ Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at 
   lines keep coming. The toolbar also has a filter, a choice of kind, **Clear**, **Copy All**, **Save…** (plain text) and
   **Show Log File**.
 - **Kept:** the latest 5,000 lines while Loupe runs. They are also written to `~/Library/Logs/Loupe/cloud.log`; at 5 MB
-  it becomes `cloud.1.log`, and the one before goes. Clear empties the window, not the file.
+  it becomes `cloud.1.log`, and the one before goes. If the file or its folder is deleted (by a cleaning app, say), it
+  is made again with the next lines. Clear empties the window, not the file.
 - The [Activity Log](#activity-log) keeps its short summaries.
 
 ---
@@ -846,7 +860,7 @@ Activity…** in **Settings ▸ Cloud**, by right-clicking the upload status at 
 | **General** | Library folder · edit markers · excluded folders (**Apply** rescans) |
 | **Import** | Apple Photos import · delete from card after import |
 | **Faces** | Recognition model · ONNX Runtime · Scan Now · group pets |
-| **Cloud** | Upload folder · Upload Now · Turn Off · Show Cloud Activity… · upload speed · days originals stay · Free up space on this Mac · Put All Back · Download All Originals · connected folders (name, Show in Library) |
+| **Cloud** | Upload folder · Upload Now · Turn Off · Show Cloud Activity… · upload speed · check the whole backup (Daily, Every 3 days, Weekly) · Check Now · days originals stay · Free up space on this Mac · Put All Back · Download All Originals · connected folders (name, Show in Library) |
 | **Sidebar** | Show or hide each sidebar item, connected folder, and the Media Types, Albums and Tags sections |
 | **Editing** | Default editor |
 | **Sharing** | Remove location when sharing · cloud folders (name, size, remove location) · Nextcloud (connect, folders for shared copies and private links, links) |

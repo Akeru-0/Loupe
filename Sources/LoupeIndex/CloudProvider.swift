@@ -21,12 +21,19 @@ public protocol CloudProvider: Sendable {
     /// Whether both folders are in the same cloud (one File Provider domain on one volume), so that renaming a file from
     /// one into the other is a move on the server: nothing is uploaded or downloaded.
     func isSameCloud(_ a: URL, _ b: URL) -> Bool
+    /// The names in a folder of the upload folder. In a File Provider folder each listing may ask the server, so a
+    /// backup pass lists as few as it can (`CloudUploadPass`).
+    func contents(ofFolder folder: URL) throws -> [String]
 }
 
 extension CloudProvider {
     public func isOnlineOnly(_ file: URL) -> Bool { false }
 
     public func uploadError(_ file: URL) -> String? { nil }
+
+    public func contents(ofFolder folder: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: folder.path)
+    }
 
     public func isSameCloud(_ a: URL, _ b: URL) -> Bool {
         guard let domain = Self.cloudDomain(of: a), domain == Self.cloudDomain(of: b) else { return false }

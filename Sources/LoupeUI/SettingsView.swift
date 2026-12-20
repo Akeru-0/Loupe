@@ -175,6 +175,19 @@ public struct SettingsView: View {
             Text("Loupe spaces out its copies to stay near this on average. A large video can briefly go faster.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            HStack {
+                Picker("Check the whole backup", selection: Binding(get: { model.fullCheckDays }, set: { model.setFullCheckDays($0) })) {
+                    ForEach(AppModel.fullCheckChoices, id: \.self) {
+                        Text($0 == 1 ? "Daily" : $0 == 7 ? "Weekly" : "Every \($0) days").tag($0)
+                    }
+                }
+                Button("Check Now") { model.checkWholeBackupNow() }
+                    .disabled(model.uploadFolder == nil)
+            }
+            Text("Other backups look only at new and changed photos, so the cloud isn't asked about every folder each "
+                + "time. The whole check finds copies that were deleted or changed in the cloud, and uploads them again.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Text("Pick a folder your sync app uploads: iCloud Drive, Nextcloud, Dropbox, Google Drive, OneDrive or a NAS "
                 + "share. Every photo is copied there into its album's folder and checked byte for byte; photos that "
                 + "fail show in Unable to Upload. Once the cloud confirms a copy, it is made online-only to save space; "

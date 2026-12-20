@@ -162,6 +162,40 @@ private final class StuckCloud: CloudProvider, @unchecked Sendable {
         #expect(next.uploadSpeed == 0 && next.uploadSpeedLimit.bytesPerSecond == nil)
     }
 
+    @Test func howOftenTheWholeBackupIsCheckedIsSavedForAllLibraries() throws {
+        let preferences = MemoryPreferences()
+        let model = AppModel(preferences: preferences, rootOverride: "/a", supportDirectory: dir, cacheDirectory: dir)
+        #expect(model.fullCheckDays == 3)
+        model.setFullCheckDays(7)
+        #expect(AppModel(preferences: preferences, rootOverride: "/b", supportDirectory: dir, cacheDirectory: dir).fullCheckDays == 7)
+    }
+
+    @Test func checkNowAndTheChosenIntervalStartAFullCheck() async throws {
+        volume.free()
+        let model = try await openModel(retry: .seconds(60))
+        let index = try #require(model.library?.index)
+        let folder = CloudUploader.recordedPath(of: cloud)
+        let long = Date(timeIntervalSinceNow: -100_000)
+        try index.setLastFullCheck(long, ofFolder: folder)  // from an earlier time with this folder
+        model.setUploadFolder(cloud)
+        try await wait { report(model)?.uploaded == 1 }
+        #expect(try #require(try index.lastFullCheck(ofFolder: folder)) > long)  // a newly chosen folder's first pass
+
+        try index.setLastFullCheck(long, ofFolder: folder)
+        model.tryUploadNow()
+        try await wait { report(model) != nil && model.uploadTask == nil }
+        #expect(abs(try #require(try index.lastFullCheck(ofFolder: folder)).timeIntervalSince(long)) < 0.01)  // not due for 3 days
+        model.setFullCheckDays(1)
+        model.tryUploadNow()
+        try await wait { ((try? index.lastFullCheck(ofFolder: folder)) ?? nil).map { $0 > Date(timeIntervalSinceNow: -60) } == true }
+
+        let recent = Date(timeIntervalSinceNow: -60)
+        try index.setLastFullCheck(recent, ofFolder: folder)
+        model.checkWholeBackupNow()
+        try await wait { ((try? index.lastFullCheck(ofFolder: folder)) ?? nil).map { $0 > recent.addingTimeInterval(1) } == true }
+        await model.library?.stop()
+    }
+
     @Test func aMissingFolderIsTriedAgain() async throws {
         volume.free()
         try FileManager.default.removeItem(at: cloud)
