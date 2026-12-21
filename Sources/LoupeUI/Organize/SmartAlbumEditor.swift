@@ -11,11 +11,13 @@ struct SmartAlbumEditing: Identifiable {
     var note: String? = nil
     var id: String { album.id }
 
-    /// A new smart album with the search's filters, named after it; nil when the search has none. Plain words become
-    /// "Filename contains", which the note says.
+    /// A new smart album with the search's filters, named after it; nil when the search has none, or when it can't be
+    /// one (`unsavable`). Plain words become "Filename contains", which the note says. Groups around `|` of one part
+    /// each make a smart album matching any rule.
     static func fromSearch(_ text: String) -> SmartAlbumEditing? {
         let search = SearchFilters.parse(text)
-        guard !search.rules.isEmpty else { return nil }
+        guard !search.rules.isEmpty, unsavable(text) == nil else { return nil }
+        let groups = SearchFilters.groups(text)
         let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var note: String?
         if !search.words.isEmpty {
@@ -23,7 +25,17 @@ struct SmartAlbumEditing: Identifiable {
             note = "\(words) became Filename contains: a smart album looks only in file names for text, while Search "
                 + "also looks in folders, cameras, lenses, tags and albums."
         }
-        return SmartAlbumEditing(album: SmartAlbum(name: name, rules: search.smartAlbumRules), isNew: true, note: note)
+        let album = SmartAlbum(name: name, matchAll: groups.count < 2, rules: groups.flatMap(\.smartAlbumRules))
+        return SmartAlbumEditing(album: album, isNew: true, note: note)
+    }
+
+    /// Why the search can't be a smart album, or nil: one matches all of its rules or any one of them, so groups
+    /// around `|` must each be a single rule.
+    static func unsavable(_ text: String) -> String? {
+        let groups = SearchFilters.groups(text)
+        guard groups.count > 1, groups.contains(where: { $0.smartAlbumRules.count > 1 }) else { return nil }
+        return "A smart album can't combine “and” inside “or”: it matches all of its conditions or any one of them. "
+            + "Put a single filter or word between each “|” to save it."
     }
 }
 

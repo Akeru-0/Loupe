@@ -316,8 +316,38 @@ extension LibraryIndex {
             args.append(contentsOf: [key, escapeLike(key) + "/%"])
         }
 
-        // Search: its filters as a smart album's rules, and each plain word anywhere below.
-        let search = SearchFilters.parse(q.searchText)
+        // Search: its filters as a smart album's rules, and each plain word anywhere below; with `|`, any one group.
+        let groups = SearchFilters.groups(q.searchText).map { searchClauses($0, now: now) }
+        if groups.count == 1 {
+            clauses += groups[0].clauses
+            args += groups[0].args
+        } else if groups.count > 1 {
+            let either = groups.map { "(" + $0.clauses.joined(separator: " AND ") + ")" }
+            clauses.append("(" + either.joined(separator: " OR ") + ")")
+            args += groups.flatMap(\.args)
+        }
+        if q.minRating > 0 {
+            clauses.append("p.rating >= ?")
+            args.append(q.minRating)
+        }
+        switch q.kind {
+        case .any: break
+        case .hasRaw: clauses.append("p.hasRaw = 1")
+        case .withoutRaw: clauses.append("p.hasRaw = 0")
+        case .videos: clauses.append("p.hasVideo = 1")
+        case .lightCraftEdited: clauses.append("p.hasLightCraftEdits = 1")
+        }
+        if let camera = q.camera { clauses.append("p.cameraModel = ?"); args.append(camera) }
+        if let lens = q.lens { clauses.append("p.lensModel = ?"); args.append(lens) }
+        return (clauses.joined(separator: " AND "), args)
+    }
+
+    /// One search group: its filters as a smart album's rules, and each plain word anywhere it could be. All must match.
+    private static func searchClauses(
+        _ search: SearchFilters, now: Date
+    ) -> (clauses: [String], args: [any DatabaseValueConvertible]) {
+        var clauses: [String] = []
+        var args: [any DatabaseValueConvertible] = []
         if !search.rules.isEmpty {
             let (sql, searchArgs) = smartAlbumSQL(SmartAlbum(name: "", rules: search.rules), now: now)
             clauses.append(sql)
@@ -334,20 +364,7 @@ extension LibraryIndex {
                 """)
             args.append(contentsOf: Array(repeating: pattern, count: 7))
         }
-        if q.minRating > 0 {
-            clauses.append("p.rating >= ?")
-            args.append(q.minRating)
-        }
-        switch q.kind {
-        case .any: break
-        case .hasRaw: clauses.append("p.hasRaw = 1")
-        case .withoutRaw: clauses.append("p.hasRaw = 0")
-        case .videos: clauses.append("p.hasVideo = 1")
-        case .lightCraftEdited: clauses.append("p.hasLightCraftEdits = 1")
-        }
-        if let camera = q.camera { clauses.append("p.cameraModel = ?"); args.append(camera) }
-        if let lens = q.lens { clauses.append("p.lensModel = ?"); args.append(lens) }
-        return (clauses.joined(separator: " AND "), args)
+        return (clauses, args)
     }
 
     static func fetchRows(db: Database, query q: PhotoQuery, now: Date) throws -> [Row] {

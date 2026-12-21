@@ -17,6 +17,9 @@ an album.
   - `-` before any filter negates it (`-raw`, `-tag:work`)
   - quotes for spaces: `album:"Iceland 2026"`
 - Words combine with AND, together with the toolbar filters and the current sidebar view.
+- Added 2026-12-21 (owner's request): `|` is OR between groups, space (AND) binds tighter: `a b | c` = (a and b)
+  or c, all within the view and the toolbar filters. Save as Smart Album works when each group is one rule (match
+  any); otherwise the link is disabled with a tooltip, as a smart album can't nest AND inside OR.
 - **Hover the magnifying glass** (or click it) → a popover listing every filter with an example, clickable to insert.
 - **Save as Smart Album…** when the search has filters: makes a smart album with the same conditions (plain text →
   a filename/keyword contains condition where possible; anything not expressible is said in the dialog).

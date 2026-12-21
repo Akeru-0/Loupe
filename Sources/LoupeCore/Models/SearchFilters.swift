@@ -1,7 +1,8 @@
 import Foundation
 
 /// What the sidebar's Search field says: filter words (`>1.9.2026`, `tag:work`, `-raw`…) as smart-album rules, and the
-/// plain words left over, each matched on its own. Every part must match (AND). Pure; the index turns it into SQL.
+/// plain words left over, each matched on its own. Every part must match (AND). `|` splits the search into groups of
+/// which any one may match (`a b | c` is (a and b) or c); see `groups`. Pure; the index turns it into SQL.
 public struct SearchFilters: Hashable, Sendable {
     /// The filters, as the rules a smart album would have (all of them must match).
     public var rules: [SmartRule] = []
@@ -21,9 +22,38 @@ public struct SearchFilters: Hashable, Sendable {
         rules + words.map { SmartRule(field: .filename, op: .contains, value: $0) }
     }
 
+    /// Every group's parts together, whatever the `|` between them: what isn't understood, and whether there are
+    /// filters. How they combine is `groups`.
     public static func parse(_ text: String) -> SearchFilters {
-        var result = SearchFilters()
+        parse(tokens(text).filter { !$0.bar })
+    }
+
+    /// The groups between `|` (outside quotes), any one of which may match; within each, everything must. Groups
+    /// with nothing in them (`fav |`, `fav || edited`) are left out.
+    public static func groups(_ text: String) -> [SearchFilters] {
+        split(text).filter { !$0.isEmpty }
+    }
+
+    /// A `|` with nothing on one side (`fav |`, `| fav`, `fav || edited`), which is left out.
+    public static func hasStrayBar(_ text: String) -> Bool {
+        let groups = split(text)
+        return groups.count > 1 && groups.contains(where: \.isEmpty)
+    }
+
+    /// Nothing to look for.
+    var isEmpty: Bool { rules.isEmpty && words.isEmpty }
+
+    private static func split(_ text: String) -> [SearchFilters] {
+        var groups: [[Token]] = [[]]
         for token in tokens(text) {
+            if token.bar { groups.append([]) } else { groups[groups.count - 1].append(token) }
+        }
+        return groups.map(parse)
+    }
+
+    private static func parse(_ tokens: [Token]) -> SearchFilters {
+        var result = SearchFilters()
+        for token in tokens {
             if token.quoted {  // "a phrase": plain text, whatever it says
                 if !token.text.isEmpty { result.words.append(token.text) }
                 continue
@@ -46,11 +76,13 @@ public struct SearchFilters: Hashable, Sendable {
         var text: String
         /// Started with a quote (a phrase), rather than having one after a filter's name (`album:"A B"`).
         var quoted: Bool
+        /// A `|` outside quotes, between groups.
+        var bar = false
     }
 
     static let quotes: Set<Character> = ["\"", "“", "”", "„"]
 
-    /// Splits at spaces outside quotes. A quote left open runs to the end.
+    /// Splits at spaces outside quotes; a `|` outside quotes is a token of its own. A quote left open runs to the end.
     static func tokens(_ text: String) -> [Token] {
         var tokens: [Token] = []
         var current = ""
@@ -68,6 +100,9 @@ public struct SearchFilters: Hashable, Sendable {
                 inQuote.toggle()
             } else if c.isWhitespace && !inQuote {
                 finish()
+            } else if c == "|" && !inQuote {
+                finish()
+                tokens.append(Token(text: "|", quoted: false, bar: true))
             } else {
                 started = true
                 current.append(c)

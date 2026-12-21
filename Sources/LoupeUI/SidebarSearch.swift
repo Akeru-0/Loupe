@@ -3,7 +3,7 @@ import LoupeCore
 import SwiftUI
 
 /// The Search field at the top of the sidebar. Resting on (or clicking) its magnifying glass lists the filters it
-/// understands; below it, words it didn't understand and, once it has filters, Save as Smart Album….
+/// understands; below it, words it didn't understand, a stray `|` and, once it has filters, Save as Smart Album….
 struct SidebarSearch: View {
     @Bindable var model: AppModel
     // `@State` is a macro whose plugin ships only with Xcode; see SettingsView.
@@ -34,11 +34,19 @@ struct SidebarSearch: View {
                 .foregroundStyle(.secondary)
                 .help("Rest on the magnifying glass to see the filters")
             }
+            if SearchFilters.hasStrayBar(model.query.searchText) {
+                Label("A “|” with nothing on one side is left out.", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Rest on the magnifying glass to see the filters")
+            }
             if !search.rules.isEmpty {
+                let unsavable = SmartAlbumEditing.unsavable(model.query.searchText)
                 Button("Save as Smart Album…") { model.saveSearchAsSmartAlbum() }
                     .buttonStyle(.link)
                     .font(.caption)
-                    .disabled(!model.canMakeSmartAlbum)
+                    .disabled(!model.canMakeSmartAlbum || unsavable != nil)
+                    .help(unsavable ?? "")
             }
         }
     }
@@ -145,6 +153,9 @@ struct SearchHelp: View {
             Example(text: "video", meaning: "videos"),
             Example(text: "pano", meaning: "panoramas"),
         ]),
+        ("Either", [
+            Example(text: "fav | edited", meaning: "either one (a space means both)"),
+        ]),
         ("Leave out", [
             Example(text: "-raw", meaning: "a minus turns any filter around"),
             Example(text: "-tag:work", meaning: "without the tag"),
@@ -159,7 +170,10 @@ struct SearchHelp: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Other words are looked for in names, folders, cameras, lenses, tags and albums. Everything must match.")
+            Text(
+                "Other words are looked for in names, folders, cameras, lenses, tags and albums. Everything must match, "
+                    + "or everything on one side of a “|”."
+            )
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

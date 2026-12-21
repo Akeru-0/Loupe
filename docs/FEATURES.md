@@ -177,17 +177,24 @@ The **Search** field at the top of the sidebar narrows whatever you're looking a
 | `rating:4`, `rating:4+`, `rating:<3` | exactly, at least, fewer stars |
 | `fav`, `edited`, `raw`, `video`, `pano` | favorites, edited photos, with a RAW file, videos, panoramas |
 | `-raw`, `-tag:work` | a minus turns a filter around |
+| `fav \| edited` | either side: `fav raw \| tag:work` is favorite RAWs, or anything tagged work |
 
 - Dates are written day.month.year, or as `2026-09-01`, and are days as your Mac's calendar has them (as the grid
   groups them). Photos without a date never match a date.
 - Quotes keep spaces together: `album:"Iceland 2026"`, or `"black sand"` as one phrase.
+- A `|` means "or" between the groups around it; a space means "and" and goes first, so `a b | c` is (a and b) or
+  c. Each group can hold filters and words, the spaces around `|` are optional (`fav|edited`), and a `|` in quotes
+  is text. The groups still stay inside the sidebar view and the toolbar filters. A `|` with nothing on one side is
+  left out, which a note under the field says.
 - Album, tag and person must be written whole, as the album's folder path (`Trips/Iceland`) or name.
 - A word that looks like a filter but isn't one (`31.2.2026`, `rating:9`) is searched as text; a note under the
   field says so.
 - **Rest on the magnifying glass** (or click it) for a list of every filter with an example; click an example to
   add it to the search.
 - **Save as Smart Album…** appears under the field when the search has filters. It opens the smart album sheet
-  with the same conditions; plain words become "Filename contains", which the sheet points out.
+  with the same conditions; plain words become "Filename contains", which the sheet points out. With `|`, it saves
+  when every group is a single filter or word (the smart album then matches any condition); a smart album can't
+  hold "and" inside "or", so otherwise the link is off and resting on it says why.
 - **What it doesn't match yet:** photo content (searching "mountains" doesn't find mountains unless the word is
   in one of the fields above), titles and captions.
 

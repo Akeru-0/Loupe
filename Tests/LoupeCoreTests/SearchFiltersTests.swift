@@ -146,4 +146,63 @@ import Testing
         ])
         #expect(s.smartAlbumRules.allSatisfy { $0.isComplete })
     }
+    @Test func barMeansOrAndSpaceBindsTighter() {
+        let fav = SmartRule(field: .photo, op: .is, value: "favorite")
+        let edited = SmartRule(field: .photo, op: .is, value: "edited")
+        let raw = SmartRule(field: .photo, op: .is, value: "raw")
+        // `a b | c` is (a and b) or c; each group keeps its filters and words.
+        let groups = SearchFilters.groups("fav Iceland | edited")
+        #expect(groups == [SearchFilters(rules: [fav], words: ["Iceland"]), SearchFilters(rules: [edited])])
+        #expect(SearchFilters.groups("fav raw|edited") == [SearchFilters(rules: [fav, raw]), SearchFilters(rules: [edited])])
+        // Spaces around `|` are optional.
+        for text in ["fav|edited", "fav | edited", " fav  |edited ", "fav| edited"] {
+            #expect(SearchFilters.groups(text) == [SearchFilters(rules: [fav]), SearchFilters(rules: [edited])], "\(text)")
+        }
+        // Without `|`, one group, as before.
+        #expect(SearchFilters.groups("fav edited") == [SearchFilters(rules: [fav, edited])])
+        #expect(SearchFilters.groups("  ").isEmpty)
+        // `parse` gives every group's parts together (for the hint and whether there are filters).
+        #expect(SearchFilters.parse("fav | Iceland 31.2.2026") == SearchFilters(
+            rules: [fav], words: ["Iceland", "31.2.2026"], unrecognized: ["31.2.2026"]))
+    }
+
+    @Test func aBarInQuotesIsText() {
+        #expect(SearchFilters.groups("\"a | b\" fav") == [
+            SearchFilters(rules: [SmartRule(field: .photo, op: .is, value: "favorite")], words: ["a | b"]),
+        ])
+        #expect(SearchFilters.groups("album:\"A|B\"") == [
+            SearchFilters(rules: [SmartRule(field: .album, op: .is, value: "A|B")]),
+        ])
+        #expect(SearchFilters.groups("\"|\"") == [SearchFilters(words: ["|"])])
+        #expect(!SearchFilters.hasStrayBar("\"|\" fav"))
+    }
+
+    @Test func emptyGroupsAreLeftOut() {
+        let fav = SearchFilters(rules: [SmartRule(field: .photo, op: .is, value: "favorite")])
+        let edited = SearchFilters(rules: [SmartRule(field: .photo, op: .is, value: "edited")])
+        #expect(SearchFilters.groups("fav |") == [fav])
+        #expect(SearchFilters.groups("| fav") == [fav])
+        #expect(SearchFilters.groups("fav || edited") == [fav, edited])
+        #expect(SearchFilters.groups("fav | | edited") == [fav, edited])
+        #expect(SearchFilters.groups("|").isEmpty && SearchFilters.groups("| |").isEmpty)
+        #expect(SearchFilters.groups("\"\" | fav") == [fav])  // an empty phrase is nothing either
+        // The hint names a `|` with nothing on one side.
+        for text in ["fav |", "| fav", "fav || edited", "|", "\"\" | fav"] { #expect(SearchFilters.hasStrayBar(text), "\(text)") }
+        for text in ["fav | edited", "fav|edited", "fav", ""] { #expect(!SearchFilters.hasStrayBar(text), "\(text)") }
+    }
+
+    @Test func negationAndDateRangesInsideGroups() {
+        #expect(SearchFilters.groups("-raw | -tag:work") == [
+            SearchFilters(rules: [SmartRule(field: .photo, op: .isNot, value: "raw")]),
+            SearchFilters(rules: [SmartRule(field: .keyword, op: .isNot, value: "work")]),
+        ])
+        #expect(SearchFilters.groups("1.9.2026-15.9.2026|2025-09-01..2025-09-15") == [
+            SearchFilters(rules: [after("2026-08-31"), before("2026-09-16")]),
+            SearchFilters(rules: [after("2025-08-31"), before("2025-09-16")]),
+        ])
+        #expect(SearchFilters.groups(">1.9.2026 fav | <1.1.2020") == [
+            SearchFilters(rules: [after("2026-08-31"), SmartRule(field: .photo, op: .is, value: "favorite")]),
+            SearchFilters(rules: [before("2020-01-02")]),
+        ])
+    }
 }

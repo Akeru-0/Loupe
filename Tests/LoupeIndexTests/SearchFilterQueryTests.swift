@@ -91,6 +91,30 @@ import LoupeCore
         #expect(try search("camera:sony", scope: .onlyInCloud) == [cloud])
     }
 
+    @Test func groupsAroundABarAreEitherOr() throws {
+        let fav = try insert("Trips", "ice", noon(1, 9, 2026), rating: 5, fav: true, camera: "Sony A7", raw: true)
+        let favPhone = try insert("", "IMG_1", noon(2, 9, 2026), fav: true, connected: "phone")
+        let workPhone = try insert("", "IMG_2", noon(1, 9, 2025), tags: ["work"], connected: "phone")
+        let rawOld = try insert("Old", "dsc", noon(1, 1, 2020), camera: "Sony A7", raw: true)
+        let plain = try insert("", "plain", noon(1, 9, 2026))
+
+        // Either group; inside each, everything.
+        #expect(try search("fav | tag:work") == [fav, favPhone, workPhone])
+        #expect(try search("fav raw | tag:work") == [fav, workPhone])
+        #expect(try search("fav|2020") == [fav, favPhone, rawOld])
+        #expect(try search("sony 2026 | img 2025") == [fav, workPhone])  // plain words keep their own clause
+        #expect(try search("1.9.2026-2.9.2026 -fav | <2021") == [plain, rawOld])
+        #expect(try search("fav | ") == [fav, favPhone])  // an empty group is left out
+        #expect(try search("\"a | b\"").isEmpty)  // text, not two groups
+        // Inside the view and with the toolbar filters: (one or the other) and the view and the toolbar.
+        #expect(try search("raw | tag:work", scope: .favorites) == [fav])
+        #expect(try search("fav | tag:work", scope: .connectedFolder("phone")) == [favPhone, workPhone])
+        var q = PhotoQuery(scope: .all)
+        q.searchText = "fav | tag:work | raw"
+        q.minRating = 5
+        #expect(Set(try index.sections(for: q).flatMap(\.photoIDs)) == [fav])
+    }
+
     @Test func aDayRunsFromMidnightToMidnightHere() throws {
         let early = try insert("", "early", noon(1, 9, 2026, hour: 0))
         let late = try insert("", "late", Calendar.current.date(byAdding: .second, value: -1, to: noon(2, 9, 2026, hour: 0))!)
