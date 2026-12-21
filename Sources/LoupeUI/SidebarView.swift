@@ -5,6 +5,17 @@ struct SidebarView: View {
     @Bindable var model: AppModel
 
     var body: some View {
+        // Search at the top (like Notes/Mail), so the toolbar stays clear; Loupe's own field, whose glass lists the filters.
+        VStack(spacing: 0) {
+            SidebarSearch(model: model)
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+            list
+        }
+    }
+
+    private var list: some View {
         List(selection: $model.selectedItemID) {
             // Albums stays even when empty: its header's menu creates the first album.
             ForEach(model.sidebarGroups.filter { !$0.items.isEmpty || $0.id == "albums" }) { group in

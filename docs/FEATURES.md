@@ -157,15 +157,39 @@ In a narrow window, the buttons fold into an **Actions** (…) menu.
 
 The **Search** field at the top of the sidebar narrows whatever you're looking at, together with the filters.
 
-- **What it matches:** text anywhere in a photo's
+- **What it matches:** each word anywhere in a photo's
   - file name
   - folder
   - camera model
   - lens model
   - tags
   - album names imported from Apple Photos
+- **Filters** can stand next to the words. Everything must match: the words, the filters, the toolbar filters and
+  the sidebar view. They work on every photo the grid shows, phone photos and photos only in the cloud too.
+
+| Filter | Finds |
+|---|---|
+| `1.9.2026`, `9.2026`, `2026` | taken on that day, in that month, in that year |
+| `>1.9.2026`, `<15.9.2026` | taken from that day on, up to that day (the day included) |
+| `1.9.2026-15.9.2026` (or `–`, `..`) | taken from the first day through the last |
+| `camera:sony`, `lens:50mm`, `name:IMG_` | camera, lens or file name contains |
+| `tag:work`, `album:Trips`, `person:Anna` | has the tag, is in the album (and its subalbums), shows the person |
+| `rating:4`, `rating:4+`, `rating:<3` | exactly, at least, fewer stars |
+| `fav`, `edited`, `raw`, `video`, `pano` | favorites, edited photos, with a RAW file, videos, panoramas |
+| `-raw`, `-tag:work` | a minus turns a filter around |
+
+- Dates are written day.month.year, or as `2026-09-01`, and are days as your Mac's calendar has them (as the grid
+  groups them). Photos without a date never match a date.
+- Quotes keep spaces together: `album:"Iceland 2026"`, or `"black sand"` as one phrase.
+- Album, tag and person must be written whole, as the album's folder path (`Trips/Iceland`) or name.
+- A word that looks like a filter but isn't one (`31.2.2026`, `rating:9`) is searched as text; a note under the
+  field says so.
+- **Rest on the magnifying glass** (or click it) for a list of every filter with an example; click an example to
+  add it to the search.
+- **Save as Smart Album…** appears under the field when the search has filters. It opens the smart album sheet
+  with the same conditions; plain words become "Filename contains", which the sheet points out.
 - **What it doesn't match yet:** photo content (searching "mountains" doesn't find mountains unless the word is
-  in one of the fields above), people's names, titles and captions.
+  in one of the fields above), titles and captions.
 
 ### Activity Log
 
@@ -316,7 +340,7 @@ A smart album shows every photo that matches your conditions and updates by itse
 | Person | includes / does not include *a named person or pet* |
 | Photo | is / is not Favorite, Edited, RAW, Video or Panorama |
 | Rating | is at least / is / is at most *stars* |
-| Camera, Lens | is / is not / contains |
+| Camera, Lens | is / is not / contains / does not contain |
 | Filename | contains / does not contain / is |
 
 Deleting a smart album never deletes photos.
@@ -909,4 +933,4 @@ These appear in menus but are greyed out, or aren't there at all:
 - Grouping the grid by year, month or day (only Imports is grouped by day).
 - Browsing albums that came from Apple Photos as albums: you can search for them and use them in smart albums.
 - Renaming individual photos.
-- Searching by what's in a photo, by people's names, or by titles and captions.
+- Searching by what's in a photo, or by titles and captions.

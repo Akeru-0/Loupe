@@ -33,8 +33,6 @@ public struct RootView: View {
                 .navigationTitle(model.viewerPhotoID == nil ? model.selectedTitle : "")
                 .navigationSubtitle(subtitle)
         }
-        // Search lives at the top of the sidebar (like Notes/Mail) so the toolbar stays clear.
-        .searchable(text: $model.query.searchText, placement: .sidebar, prompt: "Search")
         .background(TitlebarCenterAccessory(offset: headingOffset.wrappedValue, content: TitlebarCenter(model: model)))
         .onChange(of: model.viewerPhotoID != nil) { _, open in
             toolbarRoom.wrappedValue.showsViewer = open

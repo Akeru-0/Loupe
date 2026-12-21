@@ -316,8 +316,14 @@ extension LibraryIndex {
             args.append(contentsOf: [key, escapeLike(key) + "/%"])
         }
 
-        let text = q.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !text.isEmpty {
+        // Search: its filters as a smart album's rules, and each plain word anywhere below.
+        let search = SearchFilters.parse(q.searchText)
+        if !search.rules.isEmpty {
+            let (sql, searchArgs) = smartAlbumSQL(SmartAlbum(name: "", rules: search.rules), now: now)
+            clauses.append(sql)
+            args += searchArgs
+        }
+        for text in search.words {
             let pattern = "%" + escapeLike(text.precomposedStringWithCanonicalMapping) + "%"
             clauses.append("""
                 (p.stem LIKE ? ESCAPE '\\' OR (p.connectedFolder IS NULL AND p.folderPath LIKE ? ESCAPE '\\') \

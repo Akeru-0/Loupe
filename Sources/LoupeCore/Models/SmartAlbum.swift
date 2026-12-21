@@ -61,7 +61,7 @@ public struct SmartRule: Codable, Hashable, Sendable {
         case .album, .keyword, .person, .photo: [.is, .isNot]
         case .date: [.isBefore, .isAfter, .isInTheLast]
         case .rating: [.isAtLeast, .is, .isAtMost]
-        case .camera, .lens: [.is, .isNot, .contains]
+        case .camera, .lens: [.is, .isNot, .contains, .doesNotContain]
         case .filename: [.contains, .doesNotContain, .is]
         }
     }

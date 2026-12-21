@@ -7,7 +7,24 @@ import SwiftUI
 struct SmartAlbumEditing: Identifiable {
     var album: SmartAlbum
     var isNew: Bool
+    /// What the sheet should say about how it was made (Save as Smart Album from Search).
+    var note: String? = nil
     var id: String { album.id }
+
+    /// A new smart album with the search's filters, named after it; nil when the search has none. Plain words become
+    /// "Filename contains", which the note says.
+    static func fromSearch(_ text: String) -> SmartAlbumEditing? {
+        let search = SearchFilters.parse(text)
+        guard !search.rules.isEmpty else { return nil }
+        let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var note: String?
+        if !search.words.isEmpty {
+            let words = search.words.map { "“\($0)”" }.formatted(.list(type: .and))
+            note = "\(words) became Filename contains: a smart album looks only in file names for text, while Search "
+                + "also looks in folders, cameras, lenses, tags and albums."
+        }
+        return SmartAlbumEditing(album: SmartAlbum(name: name, rules: search.smartAlbumRules), isNew: true, note: note)
+    }
 }
 
 /// File ▸ New Smart Album, and Edit Smart Album / Delete Smart Album in the sidebar. Smart albums are kept with the
@@ -19,6 +36,12 @@ extension AppModel {
         guard library != nil else { return }
         smartAlbumEditing = SmartAlbumEditing(
             album: SmartAlbum(name: "", rules: [SmartRule.starting(.photo)]), isNew: true)
+    }
+
+    /// Search ▸ Save as Smart Album…: the sheet, filled in with the search's filters.
+    func saveSearchAsSmartAlbum() {
+        guard library != nil, let editing = SmartAlbumEditing.fromSearch(query.searchText) else { return }
+        smartAlbumEditing = editing
     }
 
     func editSmartAlbum(_ item: SidebarItem) {
@@ -65,6 +88,7 @@ extension AppModel {
 struct SmartAlbumEditor: View {
     let model: AppModel
     let isNew: Bool
+    let note: String?
     // `@State` is a macro whose plugin ships only with Xcode; see SettingsView.
     private let draft: State<SmartAlbum>
     private let choices: State<Choices>
@@ -80,6 +104,7 @@ struct SmartAlbumEditor: View {
     init(model: AppModel, editing: SmartAlbumEditing) {
         self.model = model
         isNew = editing.isNew
+        note = editing.note
         draft = State(initialValue: editing.album)
         choices = State(initialValue: Choices())
         matching = State(initialValue: nil)
@@ -116,6 +141,12 @@ struct SmartAlbumEditor: View {
                         remove: { draft.wrappedValue.rules.remove(at: i) },
                         add: { draft.wrappedValue.rules.insert(.starting(.photo), at: i + 1) })
                 }
+            }
+            if let note {
+                Label(note, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Text(countText(current)).foregroundStyle(.secondary).monospacedDigit()
@@ -207,8 +238,8 @@ private struct RuleRow: View {
         case .album: menu(choices.albums, empty: "No albums") { $0.replacingOccurrences(of: "/", with: " › ") }
         case .keyword: menu(choices.keywords, empty: "No keywords")
         case .person: menu(choices.people, empty: "Name people in People first")
-        case .camera where rule.op != .contains: menu(cameras, empty: "No cameras")
-        case .lens where rule.op != .contains: menu(lenses, empty: "No lenses")
+        case .camera where rule.op != .contains && rule.op != .doesNotContain: menu(cameras, empty: "No cameras")
+        case .lens where rule.op != .contains && rule.op != .doesNotContain: menu(lenses, empty: "No lenses")
         case .photo:
             Picker("Value", selection: $rule.value) {
                 ForEach(SmartRule.Kind.allCases, id: \.self) { Text(Self.title($0)).tag($0.rawValue) }
